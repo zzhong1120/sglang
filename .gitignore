@@ -232,6 +232,9 @@ compile_commands.json
 # VSCode
 .vscode
 
+# CodeGraph index
+.codegraph/
+
 1
 
 # Autoenv
