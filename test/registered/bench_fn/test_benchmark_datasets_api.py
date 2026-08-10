@@ -116,6 +116,7 @@ def make_args(**overrides):
         "random_input_len": 8,
         "random_output_len": 4,
         "random_range_ratio": 0.0,
+        "random_input_cached_ratio": 0.0,
         "image_count": 1,
         "random_image_count": False,
         "image_format": "png",
@@ -271,6 +272,34 @@ class TestBenchmarkDatasetsAPI(unittest.TestCase):
         )
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows_text))
         self.assertTrue(all(isinstance(row.prompt, list) for row in rows_ids))
+
+    def test_random_sampler_cached_prefix(self):
+        rows = sample_random_requests(
+            input_len=8,
+            output_len=4,
+            num_prompts=3,
+            range_ratio=0.0,
+            tokenizer=self.tokenizer,
+            dataset_path="",
+            random_sample=False,
+            return_text=False,
+            cached_prefix_ratio=0.5,
+        )
+        self.assertTrue(all(row.prompt_len == 8 for row in rows))
+        self.assertTrue(all(row.prompt[:4] == rows[0].prompt[:4] for row in rows))
+
+        with self.assertRaises(ValueError):
+            sample_random_requests(
+                input_len=8,
+                output_len=4,
+                num_prompts=1,
+                range_ratio=0.0,
+                tokenizer=self.tokenizer,
+                dataset_path="",
+                random_sample=False,
+                return_text=False,
+                cached_prefix_ratio=1.1,
+            )
 
     def test_custom_sampler(self):
         dataset_path = self._write_custom_jsonl()

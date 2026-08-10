@@ -12,13 +12,16 @@ python3 -m sglang.bench_serving --backend sglang --dataset-name random --num-pro
 
 import argparse
 import asyncio
+import base64
 import copy
 import importlib.util
 import json
 import os
 import random
 import shutil
+import subprocess
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -46,6 +49,8 @@ from sglang.benchmark.utils import (
 )
 
 _ROUTING_KEY_HEADER = "X-SMG-Routing-Key"
+_AZUREML_MODEL_GROUP_HEADER = "azureml-model-group"
+_AZURE_TOKEN_REFRESH_SKEW_SECONDS = 300
 
 _EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "mooncake"}
 
@@ -54,6 +59,7 @@ TERM_PLOTLIB_AVAILABLE = (importlib.util.find_spec("termplotlib") is not None) a
 )
 
 global args
+_azure_token_provider = None
 
 
 # don't want to import sglang package here
@@ -109,7 +115,98 @@ class RequestFuncOutput:
         return output
 
 
+class AzureCliTokenProvider:
+    """Cache an Azure CLI access token until shortly before it expires."""
+
+    def __init__(self, resource: str):
+        self.resource = resource
+        self._lock = threading.Lock()
+        self._token: Optional[str] = None
+        self._expires_at = 0.0
+
+    def get_token(self) -> str:
+        with self._lock:
+            if (
+                self._token
+                and self._expires_at > time.time() + _AZURE_TOKEN_REFRESH_SKEW_SECONDS
+            ):
+                return self._token
+
+            try:
+                completed = subprocess.run(
+                    [
+                        "az",
+                        "account",
+                        "get-access-token",
+                        "--resource",
+                        self.resource,
+                        "--output",
+                        "json",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError("Azure CLI executable 'az' was not found") from exc
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or str(exc)).strip()
+                raise RuntimeError(
+                    f"Azure CLI could not obtain an access token: {detail}"
+                ) from exc
+
+            try:
+                token_data = json.loads(completed.stdout)
+                token = token_data["accessToken"]
+                if not isinstance(token, str) or not token:
+                    raise ValueError("accessToken is empty")
+                expires_at = self._token_expiry(token_data, token)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Could not parse Azure CLI token response: {exc}"
+                ) from exc
+
+            self._token = token
+            self._expires_at = expires_at
+            return token
+
+    @staticmethod
+    def _token_expiry(token_data: Dict[str, Any], token: str) -> float:
+        for key in ("expires_on", "expiresOn"):
+            value = token_data.get(key)
+            if value is None:
+                continue
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                try:
+                    return datetime.fromisoformat(
+                        str(value).replace("Z", "+00:00")
+                    ).timestamp()
+                except ValueError:
+                    pass
+
+        try:
+            encoded_payload = token.split(".")[1]
+            encoded_payload += "=" * (-len(encoded_payload) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(encoded_payload))
+            return float(claims["exp"])
+        except (IndexError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("no numeric expiry or JWT exp claim was found") from exc
+
+
+def _get_azure_token_provider() -> AzureCliTokenProvider:
+    global _azure_token_provider
+    resource = getattr(args, "azure_token_resource", "https://ml.azure.com")
+    if _azure_token_provider is None or _azure_token_provider.resource != resource:
+        _azure_token_provider = AzureCliTokenProvider(resource)
+    return _azure_token_provider
+
+
 def get_auth_headers() -> Dict[str, str]:
+    if getattr(args, "azureml_model_group", None):
+        return {"Authorization": f"Bearer {_get_azure_token_provider().get_token()}"}
+
     openai_api_key = os.environ.get("OPENAI_API_KEY")
     if openai_api_key:
         return {"Authorization": f"Bearer {openai_api_key}"}
@@ -124,7 +221,15 @@ def get_request_headers() -> Dict[str, str]:
     headers = get_auth_headers()
     if h := getattr(args, "header", None):
         headers.update(parse_custom_headers(h))
+    if model_group := getattr(args, "azureml_model_group", None):
+        headers[_AZUREML_MODEL_GROUP_HEADER] = model_group
     return headers
+
+
+def _append_endpoint_path(base_url: str, path: str) -> str:
+    """Accept either a service root URL or a URL already ending in ``path``."""
+    base_url = base_url.rstrip("/")
+    return base_url if base_url.endswith(path) else f"{base_url}{path}"
 
 
 def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
@@ -1399,7 +1504,7 @@ async def benchmark(
     if pbar is not None:
         pbar.close()
 
-    if "sglang" in backend:
+    if "sglang" in backend and not getattr(args, "azureml_model_group", None):
         server_info = requests.get(
             base_url + "/get_server_info", headers=get_auth_headers()
         )
@@ -1740,7 +1845,7 @@ def run_benchmark(args_: argparse.Namespace):
         )
     elif args.backend in ["sglang", "sglang-native"]:
         api_url = (
-            f"{args.base_url}/generate"
+            _append_endpoint_path(args.base_url, "/generate")
             if args.base_url
             else f"http://{args.host}:{args.port}/generate"
         )
@@ -1778,8 +1883,14 @@ def run_benchmark(args_: argparse.Namespace):
         f"http://{args.host}:{args.port}" if args.base_url is None else args.base_url
     )
 
-    # Wait for server to be ready
-    if args.ready_check_timeout_sec > 0:
+    # Azure ML inference endpoints do not expose the OpenAI /v1/models health
+    # endpoint. Their first benchmark request serves as the readiness check.
+    if getattr(args, "azureml_model_group", None) and args.ready_check_timeout_sec > 0:
+        print(
+            "Skipping readiness check for Azure ML endpoint; "
+            "it does not use /v1/models."
+        )
+    elif args.ready_check_timeout_sec > 0:
         health_url = model_url if args.backend not in ("trt", "gserver") else base_url
         if not wait_for_endpoint(health_url, args.ready_check_timeout_sec):
             print(f"Server at {health_url} is not ready. Exiting.")
@@ -1787,6 +1898,12 @@ def run_benchmark(args_: argparse.Namespace):
 
     # Get model name
     if args.model is None:
+        if getattr(args, "azureml_model_group", None):
+            print(
+                "Please provide --model when using --azureml-model-group; "
+                "Azure ML inference endpoints do not provide /v1/models."
+            )
+            sys.exit(1)
         if args.backend == "truss":
             print(
                 "Please provide a model with `--model` when using truss backend. e.g. --model meta-llama/Llama-3.1-8B-Instruct"
@@ -1910,6 +2027,18 @@ if __name__ == "__main__":
         help="Server or API base url if not using http host and port.",
     )
     parser.add_argument(
+        "--azureml-model-group",
+        type=str,
+        default=None,
+        help="Send this value in the azureml-model-group header and authenticate requests with an Azure CLI access token.",
+    )
+    parser.add_argument(
+        "--azure-token-resource",
+        type=str,
+        default="https://ml.azure.com",
+        help="Azure resource passed to 'az account get-access-token' when --azureml-model-group is set. Default: https://ml.azure.com.",
+    )
+    parser.add_argument(
         "--host", type=str, default="0.0.0.0", help="Default host is 0.0.0.0."
     )
     parser.add_argument(
@@ -1978,12 +2107,16 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--random-input-len",
+        "--random-input",
+        dest="random_input_len",
         type=int,
         default=1024,
         help="Number of input tokens per request, used only for random and image dataset.",
     )
     parser.add_argument(
         "--random-output-len",
+        "--random-output",
+        dest="random_output_len",
         default=1024,
         type=int,
         help="Number of output tokens per request, used only for random and image dataset.",
@@ -1994,6 +2127,12 @@ if __name__ == "__main__":
         default=0.0,
         help="Range of sampled ratio of input/output length, "
         "used only for random and image dataset.",
+    )
+    parser.add_argument(
+        "--random-input-cached-ratio",
+        type=float,
+        default=0.0,
+        help="Fraction [0, 1] of every random prompt that shares one identical prefix, allowing an engine prefix cache to be exercised. Default: 0.0.",
     )
     # image dataset args
     parser.add_argument(

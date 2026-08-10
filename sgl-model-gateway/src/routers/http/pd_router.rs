@@ -1193,8 +1193,11 @@ impl PDRouter {
         use crate::core::AttachedBody;
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let request_id = Self::request_id_for_logs(headers.as_ref()).to_owned();
+        let decode_url_for_logs = decode.url().to_owned();
 
         tokio::spawn(async move {
+            let stream_started_at = Instant::now();
             futures_util::pin_mut!(stream);
             while let Some(chunk_result) = stream.next().await {
                 match chunk_result {
@@ -1209,6 +1212,12 @@ impl PDRouter {
                         };
 
                         if tx.send(Ok(result)).is_err() {
+                            info!(
+                                request_id = %request_id,
+                                decode_url = %decode_url_for_logs,
+                                elapsed_ms = stream_started_at.elapsed().as_millis(),
+                                "Downstream streaming client disconnected; dropping decode upstream stream"
+                            );
                             break;
                         }
 

@@ -26,6 +26,7 @@ class RandomDataset(BaseDataset):
     dataset_path: str
     return_text: bool
     random_sample: bool
+    cached_prefix_ratio: float
 
     @classmethod
     def from_args(cls, args: Namespace) -> "RandomDataset":
@@ -37,6 +38,7 @@ class RandomDataset(BaseDataset):
             dataset_path=args.dataset_path,
             return_text=not getattr(args, "tokenize_prompt", False),
             random_sample=(args.dataset_name == "random"),
+            cached_prefix_ratio=getattr(args, "random_input_cached_ratio", 0.0),
         )
 
     def load(
@@ -51,6 +53,7 @@ class RandomDataset(BaseDataset):
             dataset_path=self.dataset_path,
             random_sample=self.random_sample,
             return_text=self.return_text,
+            cached_prefix_ratio=self.cached_prefix_ratio,
         )
 
 
@@ -63,7 +66,19 @@ def sample_random_requests(
     dataset_path: str,
     random_sample: bool = True,
     return_text: bool = True,
+    cached_prefix_ratio: float = 0.0,
 ) -> List[DatasetRow]:
+    """Create random requests, optionally with a prefix common to every request.
+
+    ``cached_prefix_ratio`` is the fraction of each request's input tokens that
+    are replaced by an identical prefix. This lets a prefix-caching engine reuse
+    that portion of every request while preserving each request's total length.
+    """
+    if not 0.0 <= cached_prefix_ratio <= 1.0:
+        raise ValueError(
+            "cached_prefix_ratio must be between 0.0 and 1.0, inclusive."
+        )
+
     input_lens = compute_random_lens(
         full_len=input_len,
         range_ratio=range_ratio,
@@ -80,6 +95,26 @@ def sample_random_requests(
         num_special_tokens = int(tokenizer.num_special_tokens_to_add())
         for i in range(num_prompts):
             input_lens[i] = max(0, input_lens[i] - num_special_tokens)
+
+    # Compute this after accounting for server-added special tokens, so the
+    # requested ratio is based on the actual generated prompt length.
+    # A shorter request receives a slice of the same prefix, so every request
+    # has exactly floor(prompt_len * cached_prefix_ratio) shared input tokens.
+    cached_prefix_lens = [
+        int(input_len * cached_prefix_ratio) for input_len in input_lens
+    ]
+    max_cached_prefix_len = max(cached_prefix_lens, default=0)
+    cached_prefix_token_ids = (
+        np.random.randint(0, tokenizer.vocab_size, size=max_cached_prefix_len).tolist()
+        if max_cached_prefix_len
+        else []
+    )
+
+    def apply_cached_prefix(input_ids: List[int], request_idx: int) -> List[int]:
+        cached_len = cached_prefix_lens[request_idx]
+        if cached_len:
+            input_ids[:cached_len] = cached_prefix_token_ids[:cached_len]
+        return input_ids
 
     if random_sample:
         # Sample token ids from ShareGPT and repeat/truncate them to satisfy the input_lens
@@ -132,6 +167,7 @@ def sample_random_requests(
             else:
                 ratio = (input_lens[i] + prompt_len - 1) // prompt_len
                 input_ids = (prompt_token_ids * ratio)[: input_lens[i]]
+            input_ids = apply_cached_prefix(input_ids, i)
             input_content = input_ids
             if return_text:
                 input_content = tokenizer.decode(input_content)
@@ -152,6 +188,7 @@ def sample_random_requests(
                 int((offsets[i] + i + j) % tokenizer.vocab_size)
                 for j in range(input_lens[i])
             ]
+            input_content = apply_cached_prefix(input_content, i)
             if return_text:
                 input_content = tokenizer.decode(input_content)
             input_requests.append(
@@ -163,5 +200,8 @@ def sample_random_requests(
             )
 
     print(f"#Input tokens: {np.sum(input_lens)}")
+    if cached_prefix_ratio:
+        print(f"#Cached input tokens: {np.sum(cached_prefix_lens)}")
+        print(f"Cached input ratio: {cached_prefix_ratio:.1%}")
     print(f"#Output tokens: {np.sum(output_lens)}")
     return input_requests
