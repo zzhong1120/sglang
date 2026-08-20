@@ -113,6 +113,9 @@ impl TokenizerWorkflowData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalWorkerWorkflowData {
     pub config: ProtocolWorkerConfigRequest,
+    /// Optional base URL for operational endpoints such as `/health` and `/get_load`.
+    #[serde(default)]
+    pub management_url: Option<String>,
     pub connection_mode: Option<crate::core::ConnectionMode>,
     pub discovered_labels: HashMap<String, String>,
     pub dp_info: Option<super::worker::local::DpInfo>,
@@ -164,6 +167,9 @@ impl WorkerRegistrationData for LocalWorkerWorkflowData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExternalWorkerWorkflowData {
     pub config: ProtocolWorkerConfigRequest,
+    /// Optional base URL for operational endpoints such as `/health` and `/get_load`.
+    #[serde(default)]
+    pub management_url: Option<String>,
     /// Discovered model cards from /v1/models endpoint
     pub model_cards: Vec<ModelCard>,
     pub workers: Option<WorkerList>,

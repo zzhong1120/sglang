@@ -206,6 +206,20 @@ struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
     pd_decode_only_routing: bool,
 
+    /// Reject decode-only PD requests with HTTP 429 when every available decode
+    /// worker has at least this many locally tracked in-flight requests.
+    #[arg(long, help_heading = "PD Disaggregation")]
+    pd_decode_pushback_max_active_requests: Option<usize>,
+
+    /// Reject decode-only PD requests when every available decode worker reports
+    /// at least this token pool usage ratio (for example 0.95).
+    #[arg(long, help_heading = "PD Disaggregation")]
+    pd_decode_pushback_max_token_usage: Option<f64>,
+
+    /// Interval in milliseconds for polling decode worker /v1/loads metrics.
+    #[arg(long, default_value_t = 1000, help_heading = "PD Disaggregation")]
+    pd_decode_pushback_poll_interval_ms: u64,
+
     /// Specific policy for prefill nodes in PD mode
     #[arg(long, value_parser = ["random", "round_robin", "cache_aware", "power_of_two", "prefix_hash", "manual"], help_heading = "PD Disaggregation")]
     prefill_policy: Option<String>,
@@ -242,6 +256,15 @@ struct CliArgs {
         help_heading = "Service Discovery (Kubernetes)"
     )]
     service_discovery_port: u16,
+
+    /// Optional port for worker management endpoints such as /health and /get_load.
+    /// Applies to both static URLs and workers discovered through Kubernetes.
+    #[arg(
+        long,
+        alias = "service-discovery-management-port",
+        help_heading = "Worker Configuration"
+    )]
+    worker_management_port: Option<u16>,
 
     /// Kubernetes namespace to watch for pods
     #[arg(long, help_heading = "Service Discovery (Kubernetes)")]
@@ -899,6 +922,7 @@ impl CliArgs {
                 enabled: true,
                 namespace: self.service_discovery_namespace.clone(),
                 port: self.service_discovery_port,
+                management_port: self.worker_management_port,
                 check_interval_secs: 60,
                 selector: Self::parse_selector(&self.selector),
                 prefill_selector: Self::parse_selector(&self.prefill_selector),
@@ -1029,6 +1053,10 @@ impl CliArgs {
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.mcp_config_path.as_ref())
             .dp_aware(self.dp_aware)
+            .worker_management_port(self.worker_management_port)
+            .pd_decode_pushback_max_active_requests(self.pd_decode_pushback_max_active_requests)
+            .pd_decode_pushback_max_token_usage(self.pd_decode_pushback_max_token_usage)
+            .pd_decode_pushback_poll_interval_ms(self.pd_decode_pushback_poll_interval_ms)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .enable_wasm(self.enable_wasm)
@@ -1057,6 +1085,7 @@ impl CliArgs {
                 selector: Self::parse_selector(&self.selector),
                 check_interval: std::time::Duration::from_secs(60),
                 port: self.service_discovery_port,
+                management_port: self.worker_management_port,
                 namespace: self.service_discovery_namespace.clone(),
                 pd_mode: self.pd_disaggregation,
                 prefill_selector: Self::parse_selector(&self.prefill_selector),

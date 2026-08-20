@@ -11,7 +11,13 @@
 //! The ring is rebuilt only when workers are added/removed, not per-request.
 //! Uses virtual nodes (150 per worker) for even distribution and blake3 for stable hashing.
 
-use std::sync::{Arc, RwLock};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, RwLock,
+    },
+    time::Instant,
+};
 
 use dashmap::DashMap;
 use smg_mesh::OptionalMeshSyncManager;
@@ -175,6 +181,34 @@ impl Default for WorkerId {
 /// Updates create new snapshots (copy-on-write semantics).
 type ModelIndex = Arc<DashMap<String, Arc<[Arc<dyn Worker>]>>>;
 
+/// Most recent decode load reported by a worker.
+///
+#[derive(Debug, Clone)]
+pub struct DecodeLoadSnapshot {
+    pub token_usage: f64,
+    pub observed_at: Instant,
+}
+
+/// Owns one local decode in-flight slot and releases it when dropped.
+#[derive(Debug)]
+pub struct DecodeInFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for DecodeInFlightGuard {
+    fn drop(&mut self) {
+        if self
+            .counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                count.checked_sub(1)
+            })
+            .is_err()
+        {
+            tracing::warn!("Attempted to release an empty decode in-flight counter");
+        }
+    }
+}
+
 /// Worker registry with model-based indexing
 #[derive(Debug)]
 pub struct WorkerRegistry {
@@ -197,6 +231,10 @@ pub struct WorkerRegistry {
 
     /// URL to worker ID mapping
     url_to_id: Arc<DashMap<String, WorkerId>>,
+    /// Decode load snapshots keyed by the worker's inference URL.
+    decode_loads: Arc<DashMap<String, DecodeLoadSnapshot>>,
+    /// Locally tracked decode requests keyed by inference URL.
+    decode_inflight: Arc<DashMap<String, Arc<AtomicUsize>>>,
     /// Optional mesh sync manager for state synchronization
     /// When None, the registry works independently without mesh synchronization
     /// Uses RwLock for thread-safe access when setting mesh_sync after initialization
@@ -213,8 +251,52 @@ impl WorkerRegistry {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::new()),
             url_to_id: Arc::new(DashMap::new()),
+            decode_loads: Arc::new(DashMap::new()),
+            decode_inflight: Arc::new(DashMap::new()),
             mesh_sync: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Store a successful decode load observation.
+    pub fn update_decode_load(&self, worker_url: &str, snapshot: DecodeLoadSnapshot) {
+        self.decode_loads.insert(worker_url.to_string(), snapshot);
+    }
+
+    /// Read the latest decode load observation.
+    pub fn get_decode_load(&self, worker_url: &str) -> Option<DecodeLoadSnapshot> {
+        self.decode_loads.get(worker_url).map(|entry| entry.clone())
+    }
+
+    /// Atomically acquire one local decode in-flight slot.
+    pub fn try_acquire_decode_inflight(
+        &self,
+        worker_url: &str,
+        max_active_requests: Option<usize>,
+    ) -> Option<DecodeInFlightGuard> {
+        let counter = self
+            .decode_inflight
+            .entry(worker_url.to_string())
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .clone();
+
+        let acquired = counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                if max_active_requests.is_some_and(|limit| count >= limit) {
+                    None
+                } else {
+                    Some(count.saturating_add(1))
+                }
+            })
+            .is_ok();
+
+        acquired.then_some(DecodeInFlightGuard { counter })
+    }
+
+    pub fn decode_inflight_count(&self, worker_url: &str) -> usize {
+        self.decode_inflight
+            .get(worker_url)
+            .map(|count| count.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// Rebuild the hash ring for a model based on current workers in the model index
@@ -317,6 +399,8 @@ impl WorkerRegistry {
         if let Some((_, worker)) = self.workers.remove(worker_id) {
             // Remove from URL mapping
             self.url_to_id.remove(worker.url());
+            self.decode_loads.remove(worker.url());
+            self.decode_inflight.remove(worker.url());
 
             // Remove from model index using copy-on-write
             // Create new snapshot without the removed worker

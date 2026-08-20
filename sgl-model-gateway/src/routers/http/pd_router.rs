@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -22,8 +22,8 @@ use super::pd_types::api_path;
 use crate::{
     config::types::RetryConfig,
     core::{
-        is_retryable_status, HashRing, RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry,
-        WorkerType, UNKNOWN_MODEL_ID,
+        is_retryable_status, DecodeInFlightGuard, HashRing, RetryExecutor, Worker, WorkerLoadGuard,
+        WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::{
         events::{self, Event},
@@ -56,6 +56,9 @@ pub struct PDRouter {
     pub api_key: Option<String>,
     pub enable_igw: bool,
     pub decode_only_routing: bool,
+    pub decode_pushback_max_active_requests: Option<usize>,
+    pub decode_pushback_max_token_usage: Option<f64>,
+    pub decode_pushback_snapshot_ttl: Duration,
 }
 
 #[derive(Clone)]
@@ -73,6 +76,49 @@ struct PDRequestContext<'a> {
 struct PDRetryExclusions {
     prefill_url: String,
     decode_url: String,
+}
+
+#[derive(Clone, Debug)]
+struct WorkerPushbackLoad {
+    worker: String,
+    inflight_requests: usize,
+    token_usage: Option<f64>,
+    snapshot_age_ms: Option<u128>,
+    overloaded: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug)]
+struct PDWorkerSelection {
+    prefill: Arc<dyn Worker>,
+    decode: Arc<dyn Worker>,
+    decode_inflight_guard: Option<DecodeInFlightGuard>,
+}
+
+#[derive(Debug)]
+enum PDSelectionError {
+    Unavailable(String),
+    Pushback {
+        max_active_requests: Option<usize>,
+        max_token_usage: Option<f64>,
+        worker_loads: Vec<WorkerPushbackLoad>,
+    },
+}
+
+impl std::fmt::Display for PDSelectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(message) => f.write_str(message),
+            Self::Pushback {
+                max_active_requests,
+                max_token_usage,
+                worker_loads: _,
+            } => write!(
+                f,
+                "all available decode workers reached a configured load limit (active_requests={max_active_requests:?}, token_usage={max_token_usage:?})"
+            ),
+        }
+    }
 }
 
 impl PDRouter {
@@ -206,15 +252,44 @@ impl PDRouter {
                     ..
                 }
             ),
+            decode_pushback_max_active_requests: ctx
+                .router_config
+                .pd_decode_pushback_max_active_requests,
+            decode_pushback_max_token_usage: ctx.router_config.pd_decode_pushback_max_token_usage,
+            decode_pushback_snapshot_ttl: Duration::from_millis(
+                ctx.router_config
+                    .pd_decode_pushback_poll_interval_ms
+                    .saturating_mul(3),
+            ),
         })
     }
 
-    fn handle_server_selection_error(error: String) -> Response {
-        error!("Failed to select PD pair error={}", error);
-        error::service_unavailable(
-            "server_selection_failed",
-            format!("No available servers: {}", error),
-        )
+    fn handle_server_selection_error(selection_error: PDSelectionError) -> Response {
+        match selection_error {
+            PDSelectionError::Unavailable(message) => {
+                error!("Failed to select PD pair error={}", message);
+                error::service_unavailable(
+                    "server_selection_failed",
+                    format!("No available servers: {message}"),
+                )
+            }
+            PDSelectionError::Pushback {
+                max_active_requests,
+                max_token_usage,
+                worker_loads,
+            } => {
+                warn!(
+                    ?max_active_requests,
+                    ?max_token_usage,
+                    worker_loads = ?worker_loads,
+                    "Decode pushback: all available decode workers are at capacity"
+                );
+                error::too_many_requests(
+                    "pd_decode_pushback",
+                    "All available decode workers reached a configured load limit",
+                )
+            }
+        }
     }
 
     fn handle_serialization_error(error: impl std::fmt::Display) -> Response {
@@ -393,8 +468,8 @@ impl PDRouter {
                             .ok()
                             .and_then(|guard| guard.clone());
 
-                        let (prefill, decode) = match self
-                            .select_pd_pair_excluding(
+                        let selection = match self
+                            .select_pd_pair_for_request_excluding(
                                 context.request_text.as_deref(),
                                 context.model_id,
                                 context.headers.as_ref(),
@@ -407,6 +482,11 @@ impl PDRouter {
                                 return Self::handle_server_selection_error(e);
                             }
                         };
+                        let PDWorkerSelection {
+                            prefill,
+                            decode,
+                            decode_inflight_guard,
+                        } = selection;
 
                         info!(
                             request_id = Self::request_id_for_logs(headers),
@@ -456,10 +536,12 @@ impl PDRouter {
                                 context,
                                 Arc::clone(&prefill),
                                 Arc::clone(&decode),
+                                decode_inflight_guard,
                                 start_time,
                             )
                             .await
                         } else {
+                            debug_assert!(decode_inflight_guard.is_none());
                             self.execute_dual_dispatch_internal(
                                 headers,
                                 json_request,
@@ -505,7 +587,10 @@ impl PDRouter {
                     }
                 }
             },
-            |res, _attempt| is_retryable_status(res.status()),
+            |res, _attempt| {
+                is_retryable_status(res.status())
+                    && error::extract_error_code_from_response(res) != "pd_decode_pushback"
+            },
             |delay, attempt| {
                 // Layer 3 worker metrics (PD mode uses both prefill and decode workers)
                 Metrics::record_worker_retry(metrics_labels::WORKER_PREFILL, endpoint);
@@ -585,6 +670,7 @@ impl PDRouter {
                 Some(response_headers),
                 prefill,
                 decode,
+                None,
             )
         } else {
             // Handle non-streaming error response
@@ -794,6 +880,7 @@ impl PDRouter {
                         Some(response_headers),
                         prefill,
                         decode,
+                        None,
                     )
                 } else {
                     // Non-streaming response
@@ -847,6 +934,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
+        mut decode_inflight_guard: Option<DecodeInFlightGuard>,
         _start_time: Instant,
     ) -> Response {
         let _prefill_guard =
@@ -919,6 +1007,7 @@ impl PDRouter {
                         Some(response_headers),
                         prefill,
                         decode,
+                        decode_inflight_guard.take(),
                     )
                 } else {
                     let response_headers = header_utils::preserve_response_headers(res.headers());
@@ -959,7 +1048,7 @@ impl PDRouter {
         request_text: Option<&str>,
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), PDSelectionError> {
         self.select_pd_pair_excluding(request_text, model_id, headers, None)
             .await
     }
@@ -970,7 +1059,32 @@ impl PDRouter {
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
         exclusions: Option<&PDRetryExclusions>,
-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), PDSelectionError> {
+        let selection = self
+            .select_pd_pair_internal(request_text, model_id, headers, exclusions, false)
+            .await?;
+        Ok((selection.prefill, selection.decode))
+    }
+
+    async fn select_pd_pair_for_request_excluding(
+        &self,
+        request_text: Option<&str>,
+        model_id: Option<&str>,
+        headers: Option<&HeaderMap>,
+        exclusions: Option<&PDRetryExclusions>,
+    ) -> Result<PDWorkerSelection, PDSelectionError> {
+        self.select_pd_pair_internal(request_text, model_id, headers, exclusions, true)
+            .await
+    }
+
+    async fn select_pd_pair_internal(
+        &self,
+        request_text: Option<&str>,
+        model_id: Option<&str>,
+        headers: Option<&HeaderMap>,
+        exclusions: Option<&PDRetryExclusions>,
+        acquire_decode_inflight: bool,
+    ) -> Result<PDWorkerSelection, PDSelectionError> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
         debug!(
@@ -989,7 +1103,7 @@ impl PDRouter {
             self.worker_registry.get_prefill_workers()
         };
 
-        let decode_workers = if let Some(model) = effective_model_id {
+        let all_decode_workers = if let Some(model) = effective_model_id {
             self.worker_registry
                 .get_by_model(model)
                 .iter()
@@ -999,6 +1113,7 @@ impl PDRouter {
         } else {
             self.worker_registry.get_decode_workers()
         };
+        let mut decode_workers = self.apply_decode_pushback(&all_decode_workers).await?;
 
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
@@ -1017,18 +1132,46 @@ impl PDRouter {
             "prefill",
             exclusions.map(|e| e.prefill_url.as_str()),
         )
-        .await?;
+        .await
+        .map_err(PDSelectionError::Unavailable)?;
 
-        let decode = Self::pick_worker_by_policy_arc(
-            &decode_workers,
-            &*decode_policy,
-            request_text,
-            headers,
-            hash_ring,
-            "decode",
-            exclusions.map(|e| e.decode_url.as_str()),
-        )
-        .await?;
+        let (decode, decode_inflight_guard) = loop {
+            let decode = Self::pick_worker_by_policy_arc(
+                &decode_workers,
+                &*decode_policy,
+                request_text,
+                headers,
+                hash_ring.clone(),
+                "decode",
+                exclusions.map(|e| e.decode_url.as_str()),
+            )
+            .await
+            .map_err(PDSelectionError::Unavailable)?;
+
+            if !acquire_decode_inflight
+                || !self.decode_only_routing
+                || (self.decode_pushback_max_active_requests.is_none()
+                    && self.decode_pushback_max_token_usage.is_none())
+            {
+                break (decode, None);
+            }
+            if let Some(guard) = self
+                .worker_registry
+                .try_acquire_decode_inflight(decode.url(), self.decode_pushback_max_active_requests)
+            {
+                break (decode, Some(guard));
+            }
+
+            decode_workers.retain(|worker| worker.url() != decode.url());
+            if decode_workers.is_empty() {
+                return match self.apply_decode_pushback(&all_decode_workers).await {
+                    Err(error) => Err(error),
+                    Ok(_) => Err(PDSelectionError::Unavailable(
+                        "decode in-flight capacity changed concurrently".to_string(),
+                    )),
+                };
+            }
+        };
 
         // Record worker selection metrics (Layer 3)
         let model = model_id.unwrap_or(UNKNOWN_MODEL_ID);
@@ -1045,7 +1188,121 @@ impl PDRouter {
             decode_policy.name(),
         );
 
-        Ok((prefill, decode))
+        Ok(PDWorkerSelection {
+            prefill,
+            decode,
+            decode_inflight_guard,
+        })
+    }
+
+    async fn apply_decode_pushback(
+        &self,
+        workers: &[Arc<dyn Worker>],
+    ) -> Result<Vec<Arc<dyn Worker>>, PDSelectionError> {
+        if self.decode_pushback_max_active_requests.is_none()
+            && self.decode_pushback_max_token_usage.is_none()
+        {
+            return Ok(workers.to_vec());
+        }
+        if !self.decode_only_routing {
+            return Ok(workers.to_vec());
+        }
+
+        let available_workers = workers
+            .iter()
+            .filter(|worker| worker.is_available())
+            .cloned()
+            .collect::<Vec<_>>();
+        if available_workers.is_empty() {
+            return Ok(workers.to_vec());
+        }
+
+        let reports = available_workers
+            .iter()
+            .map(|worker| {
+                let inflight_requests = self.worker_registry.decode_inflight_count(worker.url());
+                let active_overloaded = self
+                    .decode_pushback_max_active_requests
+                    .is_some_and(|limit| inflight_requests >= limit);
+
+                let snapshot = self.worker_registry.get_decode_load(worker.url());
+                let token_usage = snapshot.as_ref().map(|snapshot| snapshot.token_usage);
+                let snapshot_age = snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.observed_at.elapsed());
+                let token_snapshot_fresh =
+                    snapshot_age.is_some_and(|age| age <= self.decode_pushback_snapshot_ttl);
+                let token_overloaded = token_snapshot_fresh
+                    && self
+                        .decode_pushback_max_token_usage
+                        .zip(token_usage)
+                        .is_some_and(|(limit, usage)| usage >= limit);
+                let error = self.decode_pushback_max_token_usage.and_then(|_| {
+                    if snapshot.is_none() {
+                        Some("decode token usage snapshot is not available yet".to_string())
+                    } else if !token_snapshot_fresh {
+                        Some(format!(
+                            "decode token usage snapshot is stale (age={}ms, ttl={}ms)",
+                            snapshot_age.unwrap().as_millis(),
+                            self.decode_pushback_snapshot_ttl.as_millis()
+                        ))
+                    } else {
+                        None
+                    }
+                });
+
+                WorkerPushbackLoad {
+                    worker: worker.url().to_string(),
+                    inflight_requests,
+                    token_usage,
+                    snapshot_age_ms: snapshot_age.map(|age| age.as_millis()),
+                    overloaded: active_overloaded || token_overloaded,
+                    error,
+                }
+            })
+            .collect::<Vec<_>>();
+
+        for report in &reports {
+            debug!(
+                worker = %report.worker,
+                inflight_requests = report.inflight_requests,
+                token_usage = ?report.token_usage,
+                snapshot_age_ms = ?report.snapshot_age_ms,
+                overloaded = report.overloaded,
+                error = ?report.error,
+                "Decode pushback worker load"
+            );
+        }
+
+        let overloaded_urls = reports
+            .iter()
+            .filter(|load| load.overloaded)
+            .map(|load| load.worker.clone())
+            .collect::<std::collections::HashSet<_>>();
+
+        if overloaded_urls.len() == available_workers.len() {
+            return Err(PDSelectionError::Pushback {
+                max_active_requests: self.decode_pushback_max_active_requests,
+                max_token_usage: self.decode_pushback_max_token_usage,
+                worker_loads: reports,
+            });
+        }
+
+        for report in &reports {
+            if let Some(load_error) = &report.error {
+                warn!(
+                    worker = %report.worker,
+                    error = %load_error,
+                    "Decode worker load is unavailable; allowing the worker"
+                );
+            }
+        }
+
+        Ok(workers
+            .iter()
+            .filter(|worker| !overloaded_urls.contains(worker.url()))
+            .cloned()
+            .collect())
     }
 
     async fn pick_worker_by_policy_arc(
@@ -1189,6 +1446,7 @@ impl PDRouter {
         headers: Option<HeaderMap>,
         prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
+        decode_inflight_guard: Option<DecodeInFlightGuard>,
     ) -> Response {
         use crate::core::AttachedBody;
 
@@ -1198,6 +1456,10 @@ impl PDRouter {
 
         tokio::spawn(async move {
             let stream_started_at = Instant::now();
+            // The admission slot follows the upstream worker stream, not the downstream
+            // response body. On client disconnect, the receiver is dropped and the next
+            // send fails; the task then drops both the worker stream and this guard.
+            let _decode_inflight_guard = decode_inflight_guard;
             futures_util::pin_mut!(stream);
             while let Some(chunk_result) = stream.next().await {
                 match chunk_result {
@@ -1515,12 +1777,11 @@ impl RouterTrait for PDRouter {
             }
         };
 
-        let prefill_url = format!("{}/health_generate", prefill.url());
+        let prefill_url = format!("{}/health_generate", prefill.management_url());
+        let decode_url = format!("{}/health_generate", decode.management_url());
         let (prefill_result, decode_result) = tokio::join!(
             self.client.get(&prefill_url).send(),
-            self.client
-                .get(format!("{}/health_generate", decode.url()))
-                .send()
+            self.client.get(&decode_url).send()
         );
 
         // Check results
@@ -1848,7 +2109,7 @@ impl RouterTrait for PDRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{BasicWorkerBuilder, WorkerType};
+    use crate::core::{BasicWorkerBuilder, DecodeLoadSnapshot, WorkerType};
     use crate::routers::error::HEADER_X_SMG_ERROR_CODE;
 
     fn create_test_pd_router() -> PDRouter {
@@ -1864,6 +2125,9 @@ mod tests {
             api_key: Some("test_api_key".to_string()),
             enable_igw: false,
             decode_only_routing: false,
+            decode_pushback_max_active_requests: None,
+            decode_pushback_max_token_usage: None,
+            decode_pushback_snapshot_ttl: Duration::from_secs(3),
         }
     }
 
@@ -1873,6 +2137,31 @@ mod tests {
             .build();
         worker.set_healthy(healthy);
         Box::new(worker)
+    }
+
+    fn cache_decode_load(router: &PDRouter, url: &str, token_usage: f64) {
+        router.worker_registry.update_decode_load(
+            url,
+            DecodeLoadSnapshot {
+                token_usage,
+                observed_at: Instant::now(),
+            },
+        );
+    }
+
+    fn acquire_decode_inflight(
+        router: &PDRouter,
+        url: &str,
+        count: usize,
+    ) -> Vec<DecodeInFlightGuard> {
+        (0..count)
+            .map(|_| {
+                router
+                    .worker_registry
+                    .try_acquire_decode_inflight(url, None)
+                    .unwrap()
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -1981,13 +2270,348 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_decode_pushback_excludes_worker_at_limit() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_active_requests = Some(2);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode-full".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode-open".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        let _full_guards = acquire_decode_inflight(&router, "http://decode-full", 2);
+
+        let (_, decode) = router.select_pd_pair(None, None, None).await.unwrap();
+        assert_eq!(decode.url(), "http://decode-open");
+    }
+
+    #[tokio::test]
+    async fn test_decode_pushback_uses_token_usage() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_token_usage = Some(0.95);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        for url in ["http://decode-full", "http://decode-open"] {
+            router
+                .worker_registry
+                .register(Arc::from(create_test_worker(
+                    url.to_string(),
+                    WorkerType::Decode,
+                    true,
+                )));
+        }
+        cache_decode_load(&router, "http://decode-full", 0.96);
+        cache_decode_load(&router, "http://decode-open", 0.90);
+
+        let (_, decode) = router.select_pd_pair(None, None, None).await.unwrap();
+        assert_eq!(decode.url(), "http://decode-open");
+    }
+
+    #[tokio::test]
+    async fn test_decode_pushback_counts_local_inflight_requests() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_active_requests = Some(2);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        for url in ["http://decode-busy", "http://decode-open"] {
+            router
+                .worker_registry
+                .register(Arc::from(create_test_worker(
+                    url.to_string(),
+                    WorkerType::Decode,
+                    true,
+                )));
+        }
+
+        let _busy_guards = acquire_decode_inflight(&router, "http://decode-busy", 2);
+
+        let (_, decode) = router.select_pd_pair(None, None, None).await.unwrap();
+        assert_eq!(decode.url(), "http://decode-open");
+    }
+
+    #[tokio::test]
+    async fn test_decode_pushback_atomically_reserves_between_polls() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_active_requests = Some(2);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        let mut selections = Vec::new();
+        for _ in 0..2 {
+            selections.push(
+                router
+                    .select_pd_pair_for_request_excluding(None, None, None, None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let error = router
+            .select_pd_pair_for_request_excluding(None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PDSelectionError::Pushback { .. }));
+        drop(selections);
+        assert_eq!(
+            router
+                .worker_registry
+                .decode_inflight_count("http://decode"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_inflight_guard_lives_until_stream_body_completes() {
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://prefill".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://decode".to_string(),
+            WorkerType::Decode,
+            true,
+        ));
+        let guard = router
+            .worker_registry
+            .try_acquire_decode_inflight("http://decode", Some(1))
+            .unwrap();
+        let stream = futures_util::stream::iter(vec![Ok::<_, reqwest::Error>(
+            bytes::Bytes::from_static(b"data: done\n\n"),
+        )]);
+        let response = router.create_streaming_response(
+            stream,
+            StatusCode::OK,
+            None,
+            false,
+            None,
+            None,
+            prefill,
+            decode,
+            Some(guard),
+        );
+
+        assert_eq!(
+            router
+                .worker_registry
+                .decode_inflight_count("http://decode"),
+            1
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, "data: done\n\n");
+        assert_eq!(
+            router
+                .worker_registry
+                .decode_inflight_count("http://decode"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decode_inflight_guard_survives_client_disconnect_until_upstream_exits() {
+        let router = create_test_pd_router();
+        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://prefill".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        ));
+        let decode: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://decode".to_string(),
+            WorkerType::Decode,
+            true,
+        ));
+        let guard = router
+            .worker_registry
+            .try_acquire_decode_inflight("http://decode", Some(1))
+            .unwrap();
+        let (upstream_tx, upstream_rx) = tokio::sync::mpsc::unbounded_channel();
+        let upstream = UnboundedReceiverStream::new(upstream_rx).map(Ok::<_, reqwest::Error>);
+        let response = router.create_streaming_response(
+            upstream,
+            StatusCode::OK,
+            None,
+            false,
+            None,
+            None,
+            prefill,
+            decode,
+            Some(guard),
+        );
+
+        drop(response);
+        assert_eq!(
+            router
+                .worker_registry
+                .decode_inflight_count("http://decode"),
+            1
+        );
+
+        drop(upstream_tx);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while router
+                .worker_registry
+                .decode_inflight_count("http://decode")
+                != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_decode_pushback_fails_open_for_stale_snapshot() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_token_usage = Some(0.95);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        router.worker_registry.update_decode_load(
+            "http://decode",
+            DecodeLoadSnapshot {
+                token_usage: 1.0,
+                observed_at: Instant::now() - Duration::from_secs(4),
+            },
+        );
+
+        let (_, decode) = router.select_pd_pair(None, None, None).await.unwrap();
+        assert_eq!(decode.url(), "http://decode");
+    }
+
+    #[tokio::test]
+    async fn test_decode_pushback_returns_429_with_worker_loads() {
+        let mut router = create_test_pd_router();
+        router.decode_only_routing = true;
+        router.decode_pushback_max_active_requests = Some(2);
+
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://prefill".to_string(),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode-1".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        router
+            .worker_registry
+            .register(Arc::from(create_test_worker(
+                "http://decode-2".to_string(),
+                WorkerType::Decode,
+                true,
+            )));
+        let _first_guards = acquire_decode_inflight(&router, "http://decode-1", 2);
+        let _second_guards = acquire_decode_inflight(&router, "http://decode-2", 2);
+
+        let selection_error = router.select_pd_pair(None, None, None).await.unwrap_err();
+        let response = PDRouter::handle_server_selection_error(selection_error);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get(HEADER_X_SMG_ERROR_CODE).unwrap(),
+            "pd_decode_pushback"
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("configured load limit"));
+        assert!(!body.contains("http://decode-1"));
+        assert!(!body.contains("http://decode-2"));
+    }
+
+    #[tokio::test]
     async fn test_empty_worker_lists() {
         let router = create_test_pd_router();
 
         let result = router.select_pd_pair(None, None, None).await;
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("No prefill workers available"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("No prefill workers available"));
     }
 
     #[test]
@@ -2147,6 +2771,7 @@ mod tests {
                 None,
                 prefill_ref.clone(),
                 decode_ref.clone(),
+                None,
             );
 
             // Guards are now attached to response body, so load should be 1

@@ -9,6 +9,70 @@ impl ConfigValidator {
         Self::validate_policy(&config.policy)?;
         Self::validate_server_settings(config)?;
 
+        if config.worker_management_port == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "worker_management_port".to_string(),
+                value: "0".to_string(),
+                reason: "Port must be > 0".to_string(),
+            });
+        }
+
+        if let Some(max) = config.pd_decode_pushback_max_active_requests {
+            if max == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "pd_decode_pushback_max_active_requests".to_string(),
+                    value: max.to_string(),
+                    reason: "Must be > 0".to_string(),
+                });
+            }
+
+            if !matches!(
+                config.mode,
+                RoutingMode::PrefillDecode {
+                    decode_only_routing: true,
+                    ..
+                }
+            ) {
+                return Err(ConfigError::InvalidValue {
+                    field: "pd_decode_pushback_max_active_requests".to_string(),
+                    value: max.to_string(),
+                    reason: "Requires PD decode-only routing".to_string(),
+                });
+            }
+        }
+
+        if let Some(max) = config.pd_decode_pushback_max_token_usage {
+            if !max.is_finite() || !(0.0..=1.0).contains(&max) || max == 0.0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "pd_decode_pushback_max_token_usage".to_string(),
+                    value: max.to_string(),
+                    reason: "Must be finite and in the range (0, 1]".to_string(),
+                });
+            }
+
+            if !matches!(
+                config.mode,
+                RoutingMode::PrefillDecode {
+                    decode_only_routing: true,
+                    ..
+                }
+            ) {
+                return Err(ConfigError::InvalidValue {
+                    field: "pd_decode_pushback_max_token_usage".to_string(),
+                    value: max.to_string(),
+                    reason: "Requires PD decode-only routing".to_string(),
+                });
+            }
+        }
+
+        if config.pd_decode_pushback_poll_interval_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "pd_decode_pushback_poll_interval_ms".to_string(),
+                value: "0".to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+
         if let Some(discovery) = &config.discovery {
             Self::validate_discovery(discovery, &config.mode)?;
         }
@@ -326,6 +390,14 @@ impl ConfigValidator {
             return Err(ConfigError::InvalidValue {
                 field: "discovery.port".to_string(),
                 value: discovery.port.to_string(),
+                reason: "Port must be > 0".to_string(),
+            });
+        }
+
+        if discovery.management_port == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "discovery.management_port".to_string(),
+                value: "0".to_string(),
                 reason: "Port must be > 0".to_string(),
             });
         }
@@ -689,6 +761,34 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_zero_service_discovery_management_port() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec![],
+            },
+            PolicyConfig::Random,
+        );
+        config.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            management_port: Some(0),
+            selector: vec![("app".to_string(), "test".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        });
+
+        assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn test_validate_zero_static_worker_management_port() {
+        let mut config = RouterConfig::default();
+        config.worker_management_port = Some(0);
+
+        assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
     fn test_validate_invalid_urls() {
         let config = RouterConfig::new(
             RoutingMode::Regular {
@@ -1006,5 +1106,50 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_decode_pushback_token_usage() {
+        let mut config = RouterConfig::new(
+            RoutingMode::PrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                decode_only_routing: true,
+            },
+            PolicyConfig::Random,
+        );
+        config.pd_decode_pushback_max_token_usage = Some(0.95);
+        assert!(ConfigValidator::validate(&config).is_ok());
+
+        config.pd_decode_pushback_max_token_usage = Some(1.01);
+        assert!(ConfigValidator::validate(&config).is_err());
+
+        config.pd_decode_pushback_max_token_usage = Some(f64::NAN);
+        assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn test_validate_decode_pushback_requires_decode_only_routing() {
+        let mut config = RouterConfig::new(
+            RoutingMode::PrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                decode_only_routing: false,
+            },
+            PolicyConfig::Random,
+        );
+        config.pd_decode_pushback_max_token_usage = Some(0.95);
+        assert!(ConfigValidator::validate(&config).is_err());
+    }
+
+    #[test]
+    fn test_validate_decode_pushback_poll_interval() {
+        let mut config = RouterConfig::default();
+        config.pd_decode_pushback_poll_interval_ms = 0;
+        assert!(ConfigValidator::validate(&config).is_err());
     }
 }

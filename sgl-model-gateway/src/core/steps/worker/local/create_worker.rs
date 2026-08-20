@@ -129,6 +129,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
                 runtime_type,
                 circuit_breaker_config,
                 health_config,
+                context.data.management_url.as_deref(),
                 config,
                 &final_labels,
             )?
@@ -141,6 +142,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
                 runtime_type,
                 circuit_breaker_config,
                 health_config,
+                context.data.management_url.as_deref(),
                 config,
                 &final_labels,
             )
@@ -303,6 +305,7 @@ fn create_dp_aware_workers(
     runtime_type: RuntimeType,
     circuit_breaker_config: CircuitBreakerConfig,
     health_config: HealthConfig,
+    management_url: Option<&str>,
     config: &WorkerConfigRequest,
     final_labels: &HashMap<String, String>,
 ) -> Result<Vec<Arc<dyn Worker>>, WorkflowError> {
@@ -326,6 +329,10 @@ fn create_dp_aware_workers(
                 .runtime_type(runtime_type.clone())
                 .circuit_breaker_config(circuit_breaker_config.clone())
                 .health_config(health_config.clone());
+
+        if let Some(management_url) = management_url {
+            builder = builder.management_url(management_url);
+        }
 
         if let Some(ref api_key) = config.api_key {
             builder = builder.api_key(api_key.clone());
@@ -360,6 +367,7 @@ fn create_single_worker(
     runtime_type: RuntimeType,
     circuit_breaker_config: CircuitBreakerConfig,
     health_config: HealthConfig,
+    management_url: Option<&str>,
     config: &WorkerConfigRequest,
     final_labels: &HashMap<String, String>,
 ) -> Vec<Arc<dyn Worker>> {
@@ -372,6 +380,10 @@ fn create_single_worker(
         .runtime_type(runtime_type)
         .circuit_breaker_config(circuit_breaker_config)
         .health_config(health_config);
+
+    if let Some(management_url) = management_url {
+        builder = builder.management_url(management_url);
+    }
 
     if let Some(ref api_key) = config.api_key {
         builder = builder.api_key(api_key.clone());

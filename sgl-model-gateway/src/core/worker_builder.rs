@@ -14,6 +14,7 @@ use crate::{observability::metrics::Metrics, routers::grpc::client::GrpcClient};
 /// Builder for creating BasicWorker instances with fluent API
 pub struct BasicWorkerBuilder {
     url: String,
+    management_url: Option<String>,
     api_key: Option<String>,
     worker_type: WorkerType,
     connection_mode: ConnectionMode,
@@ -30,6 +31,7 @@ impl BasicWorkerBuilder {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            management_url: None,
             api_key: None,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
@@ -46,6 +48,7 @@ impl BasicWorkerBuilder {
     pub fn new_with_type(url: impl Into<String>, worker_type: WorkerType) -> Self {
         Self {
             url: url.into(),
+            management_url: None,
             api_key: None,
             worker_type,
             connection_mode: ConnectionMode::Http,
@@ -61,6 +64,12 @@ impl BasicWorkerBuilder {
     /// Set the API key
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Set a separate base URL for operational endpoints.
+    pub fn management_url(mut self, management_url: impl Into<String>) -> Self {
+        self.management_url = Some(management_url.into());
         self
     }
 
@@ -163,6 +172,7 @@ impl BasicWorkerBuilder {
 
         let metadata = WorkerMetadata {
             url: self.url.clone(),
+            management_url: self.management_url,
             api_key: self.api_key,
             worker_type: self.worker_type,
             connection_mode: self.connection_mode,
@@ -211,6 +221,7 @@ impl BasicWorkerBuilder {
 /// Builder for creating DPAwareWorker instances with fluent API
 pub struct DPAwareWorkerBuilder {
     base_url: String,
+    management_url: Option<String>,
     api_key: Option<String>,
     dp_rank: usize,
     dp_size: usize,
@@ -229,6 +240,7 @@ impl DPAwareWorkerBuilder {
     pub fn new(base_url: impl Into<String>, dp_rank: usize, dp_size: usize) -> Self {
         Self {
             base_url: base_url.into(),
+            management_url: None,
             api_key: None,
             dp_rank,
             dp_size,
@@ -252,6 +264,7 @@ impl DPAwareWorkerBuilder {
     ) -> Self {
         Self {
             base_url: base_url.into(),
+            management_url: None,
             api_key: None,
             dp_rank,
             dp_size,
@@ -269,6 +282,12 @@ impl DPAwareWorkerBuilder {
     /// Set the API key
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
+        self
+    }
+
+    /// Set a separate base URL for operational endpoints.
+    pub fn management_url(mut self, management_url: impl Into<String>) -> Self {
+        self.management_url = Some(management_url.into());
         self
     }
 
@@ -347,6 +366,9 @@ impl DPAwareWorkerBuilder {
         if let Some(client) = self.grpc_client {
             builder = builder.grpc_client(client);
         }
+        if let Some(management_url) = self.management_url {
+            builder = builder.management_url(management_url);
+        }
         if let Some(api_key) = self.api_key {
             builder = builder.api_key(api_key);
         }
@@ -368,6 +390,7 @@ mod tests {
         let worker = BasicWorkerBuilder::new("http://localhost:8080").build();
 
         assert_eq!(worker.url(), "http://localhost:8080");
+        assert_eq!(worker.management_url(), "http://localhost:8080");
         assert_eq!(worker.worker_type(), &WorkerType::Regular);
         assert_eq!(worker.connection_mode(), &ConnectionMode::Http);
         assert!(worker.is_healthy());

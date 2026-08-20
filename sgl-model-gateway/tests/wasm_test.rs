@@ -66,6 +66,7 @@ async fn create_test_context_with_wasm() -> Arc<AppContext> {
         policy_registry.clone(),
         client.clone(),
         config.worker_startup_check_interval_secs,
+        None,
     )));
 
     // Create empty OnceLock for worker job queue, workflow engines, and mcp manager

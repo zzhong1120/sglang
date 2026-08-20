@@ -313,10 +313,12 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
 /// Helper to create initial workflow data for local worker registration
 pub fn create_local_worker_workflow_data(
     config: WorkerConfigRequest,
+    management_url: Option<String>,
     app_context: Arc<AppContext>,
 ) -> LocalWorkerWorkflowData {
     LocalWorkerWorkflowData {
         config,
+        management_url,
         connection_mode: None,
         discovered_labels: std::collections::HashMap::new(),
         dp_info: None,

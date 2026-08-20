@@ -242,6 +242,7 @@ impl WorkerService {
 
         let job = Job::AddWorker {
             config: Box::new(config),
+            management_url: None,
         };
 
         self.get_job_queue()?

@@ -22,6 +22,10 @@ pub struct RouterConfig {
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
     pub api_key: Option<String>,
+    /// Optional port used for worker management endpoints such as `/health` and `/get_load`.
+    /// Applies to both statically configured and service-discovered workers.
+    #[serde(default)]
+    pub worker_management_port: Option<u16>,
     pub discovery: Option<DiscoveryConfig>,
     pub metrics: Option<MetricsConfig>,
     pub trace_config: Option<TraceConfig>,
@@ -46,6 +50,18 @@ pub struct RouterConfig {
     pub health_check: HealthCheckConfig,
     #[serde(default)]
     pub enable_igw: bool,
+    /// Maximum locally tracked in-flight requests allowed on a decode worker before
+    /// decode-only PD routing pushes the request back with HTTP 429.
+    /// None disables decode pushback.
+    #[serde(default)]
+    pub pd_decode_pushback_max_active_requests: Option<usize>,
+    /// Maximum per-DP-rank token pool usage allowed on a decode worker.
+    /// Values are ratios in (0, 1], for example 0.95.
+    #[serde(default)]
+    pub pd_decode_pushback_max_token_usage: Option<f64>,
+    /// Polling interval for cached decode load observations.
+    #[serde(default = "default_pd_decode_pushback_poll_interval_ms")]
+    pub pd_decode_pushback_poll_interval_ms: u64,
     /// Can be a HuggingFace model ID or local path
     pub model_path: Option<String>,
     /// Overrides model_path tokenizer if provided
@@ -144,6 +160,10 @@ impl Default for TokenizerCacheConfig {
 
 fn default_history_backend() -> HistoryBackend {
     HistoryBackend::Memory
+}
+
+fn default_pd_decode_pushback_poll_interval_ms() -> u64 {
+    1000
 }
 
 /// Routing mode configuration
@@ -332,7 +352,12 @@ pub struct DiscoveryConfig {
     pub enabled: bool,
     /// None = all namespaces
     pub namespace: Option<String>,
+    /// Port used for inference traffic to discovered workers.
     pub port: u16,
+    /// Optional port used for worker management endpoints such as `/health` and `/get_load`.
+    /// When unset, management requests use `port`.
+    #[serde(default)]
+    pub management_port: Option<u16>,
     pub check_interval_secs: u64,
     /// Regular mode
     pub selector: HashMap<String, String>,
@@ -359,6 +384,7 @@ impl Default for DiscoveryConfig {
             enabled: false,
             namespace: None,
             port: 8000,
+            management_port: None,
             check_interval_secs: 120,
             selector: HashMap::new(),
             prefill_selector: HashMap::new(),
@@ -488,6 +514,7 @@ impl Default for RouterConfig {
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
             api_key: None,
+            worker_management_port: None,
             discovery: None,
             metrics: None,
             trace_config: None,
@@ -505,6 +532,9 @@ impl Default for RouterConfig {
             disable_circuit_breaker: false,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
+            pd_decode_pushback_max_active_requests: None,
+            pd_decode_pushback_max_token_usage: None,
+            pd_decode_pushback_poll_interval_ms: default_pd_decode_pushback_poll_interval_ms(),
             connection_mode: ConnectionMode::Http,
             model_path: None,
             tokenizer_path: None,
@@ -872,6 +902,7 @@ mod tests {
             enabled: true,
             namespace: Some("default".to_string()),
             port: 9000,
+            management_port: Some(9001),
             check_interval_secs: 30,
             selector: selector.clone(),
             prefill_selector: selector.clone(),
@@ -884,6 +915,7 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.namespace, Some("default".to_string()));
         assert_eq!(config.port, 9000);
+        assert_eq!(config.management_port, Some(9001));
         assert_eq!(config.selector.len(), 2);
         assert_eq!(config.selector.get("app"), Some(&"sglang".to_string()));
     }
@@ -1150,6 +1182,7 @@ mod tests {
                 enabled: true,
                 namespace: Some("production".to_string()),
                 port: 8443,
+                management_port: Some(8444),
                 check_interval_secs: 120,
                 selector: selectors.clone(),
                 prefill_selector: selectors.clone(),

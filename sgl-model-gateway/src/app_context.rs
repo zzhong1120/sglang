@@ -463,6 +463,9 @@ impl AppContextBuilder {
                 .clone(),
             client.clone(),
             config.worker_startup_check_interval_secs,
+            config
+                .pd_decode_pushback_max_token_usage
+                .map(|_| config.pd_decode_pushback_poll_interval_ms),
         )));
         self
     }

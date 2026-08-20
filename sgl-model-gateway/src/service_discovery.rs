@@ -34,7 +34,10 @@ pub struct ServiceDiscoveryConfig {
     pub enabled: bool,
     pub selector: HashMap<String, String>,
     pub check_interval: Duration,
+    /// Port used for inference traffic to discovered workers.
     pub port: u16,
+    /// Optional port used for `/health` and `/get_load`; falls back to `port`.
+    pub management_port: Option<u16>,
     pub namespace: Option<String>,
     // PD mode specific configuration
     pub pd_mode: bool,
@@ -54,6 +57,7 @@ impl Default for ServiceDiscoveryConfig {
             selector: HashMap::new(),
             check_interval: Duration::from_secs(60),
             port: 8000,
+            management_port: None,
             namespace: None,
             pd_mode: false,
             prefill_selector: HashMap::new(),
@@ -283,6 +287,7 @@ pub async fn start_service_discovery(
 
         let config_arc = Arc::new(config.clone());
         let port = config.port;
+        let management_port = config.management_port.unwrap_or(port);
 
         // Spawn router discovery task if enabled and mesh is available
         // Router discovery requires mesh to be enabled to update cluster state
@@ -360,6 +365,7 @@ pub async fn start_service_discovery(
                                     tracked_pods_inner,
                                     app_context_inner,
                                     port,
+                                    management_port,
                                     config_inner.pd_mode,
                                 )
                                 .await;
@@ -401,9 +407,11 @@ async fn handle_pod_event(
     tracked_pods: Arc<Mutex<HashSet<PodInfo>>>,
     app_context: Arc<AppContext>,
     port: u16,
+    management_port: u16,
     pd_mode: bool,
 ) {
     let worker_url = pod_info.worker_url(port);
+    let management_url = pod_info.worker_url(management_port);
 
     if pod_info.is_healthy() {
         // Track whether to add and get count in single lock acquisition
@@ -478,6 +486,7 @@ async fn handle_pod_event(
 
             let job = Job::AddWorker {
                 config: Box::new(config.clone()),
+                management_url: Some(management_url),
             };
 
             if let Some(job_queue) = app_context.worker_job_queue.get() {
@@ -877,6 +886,7 @@ mod tests {
             selector: HashMap::new(),
             check_interval: Duration::from_secs(60),
             port: 8080,
+            management_port: None,
             namespace: None,
             pd_mode: true,
             prefill_selector,
@@ -917,6 +927,7 @@ mod tests {
         assert!(config.selector.is_empty());
         assert_eq!(config.check_interval, Duration::from_secs(60));
         assert_eq!(config.port, 8000);
+        assert!(config.management_port.is_none());
         assert!(config.namespace.is_none());
         assert!(!config.pd_mode);
         assert!(config.prefill_selector.is_empty());
@@ -1175,6 +1186,7 @@ mod tests {
             Arc::clone(&tracked_pods),
             Arc::clone(&app_context),
             port,
+            port,
             false, // pd_mode = false
         )
         .await;
@@ -1230,6 +1242,7 @@ mod tests {
             Arc::clone(&tracked_pods),
             Arc::clone(&app_context),
             port,
+            port,
             true, // pd_mode = true for PD pod
         )
         .await;
@@ -1262,6 +1275,7 @@ mod tests {
             &pod_info,
             Arc::clone(&tracked_pods),
             Arc::clone(&app_context),
+            port,
             port,
             true, // pd_mode = true for PD pod
         )
@@ -1361,6 +1375,7 @@ mod tests {
             Arc::clone(&tracked_pods),
             Arc::clone(&app_context),
             port,
+            port,
             false, // pd_mode = false
         )
         .await;
@@ -1394,6 +1409,7 @@ mod tests {
             &pod_info,
             Arc::clone(&tracked_pods),
             Arc::clone(&app_context),
+            port,
             port,
             true, // pd_mode = true
         )

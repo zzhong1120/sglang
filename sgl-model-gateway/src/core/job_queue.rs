@@ -13,6 +13,7 @@ use dashmap::DashMap;
 use smg_mcp::McpConfig;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, error, info, warn};
+use url::Url;
 use wfaas::WorkflowId;
 
 use crate::{
@@ -34,6 +35,8 @@ use crate::{
 pub enum Job {
     AddWorker {
         config: Box<WorkerConfigRequest>,
+        /// Optional base URL for operational endpoints such as `/health` and `/get_load`.
+        management_url: Option<String>,
     },
     UpdateWorker {
         url: String,
@@ -85,7 +88,7 @@ impl Job {
     /// Get worker URL, MCP server name, WASM module, or tokenizer identifier for logging and status tracking
     pub fn worker_url(&self) -> &str {
         match self {
-            Job::AddWorker { config } => &config.url,
+            Job::AddWorker { config, .. } => &config.url,
             Job::UpdateWorker { url, .. } => url,
             Job::RemoveWorker { url } => url,
             Job::InitializeWorkersFromConfig { .. } => "startup",
@@ -127,6 +130,13 @@ pub struct JobQueue {
     status_map: Arc<DashMap<String, JobStatus>>,
     /// Semaphore to limit concurrent job execution
     concurrency_limit: Arc<Semaphore>,
+}
+
+fn management_url_with_port(worker_url: &str, management_port: Option<u16>) -> Option<String> {
+    let port = management_port?;
+    let mut url = Url::parse(worker_url).ok()?;
+    url.set_port(Some(port)).ok()?;
+    Some(url.to_string().trim_end_matches('/').to_string())
 }
 
 impl std::fmt::Debug for JobQueue {
@@ -293,7 +303,10 @@ impl JobQueue {
     /// Execute a specific job
     async fn execute_job(job: &Job, context: &Arc<AppContext>) -> Result<String, String> {
         match job {
-            Job::AddWorker { config } => {
+            Job::AddWorker {
+                config,
+                management_url,
+            } => {
                 let engines = context
                     .workflow_engines
                     .get()
@@ -307,6 +320,7 @@ impl JobQueue {
                     Some("external") => {
                         let workflow_data = create_external_worker_workflow_data(
                             (**config).clone(),
+                            management_url.clone(),
                             Arc::clone(context),
                         );
                         let instance_id = engines
@@ -336,6 +350,7 @@ impl JobQueue {
                     _ => {
                         let workflow_data = create_local_worker_workflow_data(
                             (**config).clone(),
+                            management_url.clone(),
                             Arc::clone(context),
                         );
                         let instance_id = engines
@@ -495,6 +510,7 @@ impl JobQueue {
             }
             Job::InitializeWorkersFromConfig { router_config } => {
                 let api_key = router_config.api_key.clone();
+                let management_port = router_config.worker_management_port;
                 let mut worker_count = 0;
 
                 // Create iterator of (url, worker_type, bootstrap_port) tuples based on mode
@@ -561,6 +577,7 @@ impl JobQueue {
 
                             let job = Job::AddWorker {
                                 config: Box::new(config),
+                                management_url: management_url_with_port(url, management_port),
                             };
 
                             if let Some(queue) = context.worker_job_queue.get() {
@@ -596,6 +613,7 @@ impl JobQueue {
                 // Process all workers with unified loop
                 for (url, worker_type, bootstrap_port) in workers {
                     let url_for_error = url.clone(); // Clone for error message
+                    let management_url = management_url_with_port(&url, management_port);
                     let config = WorkerConfigRequest {
                         url,
                         api_key: api_key.clone(),
@@ -621,6 +639,7 @@ impl JobQueue {
 
                     let job = Job::AddWorker {
                         config: Box::new(config),
+                        management_url,
                     };
 
                     if let Some(queue) = context.worker_job_queue.get() {
@@ -794,5 +813,27 @@ impl JobQueue {
                 status_map.len()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::management_url_with_port;
+
+    #[test]
+    fn static_worker_management_url_replaces_inference_port() {
+        assert_eq!(
+            management_url_with_port("http://10.0.0.5:8080", Some(9090)).as_deref(),
+            Some("http://10.0.0.5:9090")
+        );
+        assert_eq!(
+            management_url_with_port("http://[2001:db8::1]:8080", Some(9090)).as_deref(),
+            Some("http://[2001:db8::1]:9090")
+        );
+    }
+
+    #[test]
+    fn static_worker_management_url_is_absent_without_override() {
+        assert_eq!(management_url_with_port("http://10.0.0.5:8080", None), None);
     }
 }

@@ -2,12 +2,16 @@
 //!
 //! Provides worker lifecycle operations and fan-out request utilities.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::response::{IntoResponse, Response};
 use futures::{
     future,
-    stream::{self, StreamExt},
+    stream::{self, FuturesUnordered, StreamExt},
 };
 use http::StatusCode;
 use serde_json::Value;
@@ -18,7 +22,10 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    core::{metrics_aggregator::MetricPack, ConnectionMode, Worker, WorkerRegistry, WorkerType},
+    core::{
+        metrics_aggregator::MetricPack, ConnectionMode, DecodeLoadSnapshot, Worker, WorkerRegistry,
+        WorkerType,
+    },
     policies::PolicyRegistry,
     protocols::worker_spec::{FlushCacheResult, WorkerLoadInfo, WorkerLoadsResult},
 };
@@ -44,7 +51,7 @@ async fn fan_out(
         .map(|worker| {
             let client = client.clone();
             let url = worker.url().to_string();
-            let full_url = format!("{}/{}", url, endpoint);
+            let full_url = format!("{}/{}", worker.management_url(), endpoint);
             let api_key = worker.api_key().clone();
             let method = method.clone();
 
@@ -83,7 +90,58 @@ impl IntoResponse for EngineMetricsResult {
 
 pub struct WorkerManager;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkerLoadMetrics {
+    pub token_usage: f64,
+}
+
 impl WorkerManager {
+    /// Fetch peak token usage across all DP ranks.
+    pub async fn get_worker_load_metrics(
+        worker: &dyn Worker,
+        client: &reqwest::Client,
+    ) -> Result<WorkerLoadMetrics, String> {
+        let load_url = format!("{}/v1/loads?include=core", worker.management_url());
+        let mut req = client.get(&load_url).timeout(REQUEST_TIMEOUT);
+        if let Some(key) = worker.api_key() {
+            req = req.bearer_auth(key);
+        }
+
+        let response = req
+            .send()
+            .await
+            .map_err(|e| format!("request failed: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+
+        let json: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("invalid JSON: {e}"))?;
+        let ranks = json
+            .get("loads")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "expected a loads array of per-DP-rank metrics".to_string())?;
+        if ranks.is_empty() {
+            return Err("expected at least one per-DP-rank load metric".to_string());
+        }
+
+        let mut token_usage = 0.0f64;
+        for rank in ranks {
+            let rank_token_usage = rank
+                .get("token_usage")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "missing numeric token_usage".to_string())?;
+            if !rank_token_usage.is_finite() || !(0.0..=1.0).contains(&rank_token_usage) {
+                return Err("token_usage must be finite and between 0 and 1".to_string());
+            }
+            token_usage = token_usage.max(rank_token_usage);
+        }
+
+        Ok(WorkerLoadMetrics { token_usage })
+    }
+
     pub fn get_worker_urls(registry: &Arc<WorkerRegistry>) -> Vec<String> {
         registry
             .get_all()
@@ -168,6 +226,7 @@ impl WorkerManager {
             .iter()
             .map(|worker| {
                 let url = worker.url().to_string();
+                let management_url = worker.management_url().to_string();
                 let api_key = worker.api_key().clone();
                 let worker_type = match worker.worker_type() {
                     WorkerType::Regular => None,
@@ -179,7 +238,8 @@ impl WorkerManager {
 
                 async move {
                     let load = if is_http {
-                        Self::parse_load_response(&client, &url, api_key.as_deref()).await
+                        Self::parse_load_response(&client, &management_url, api_key.as_deref())
+                            .await
                     } else {
                         -1
                     };
@@ -272,6 +332,7 @@ pub struct LoadMonitor {
     policy_registry: Arc<PolicyRegistry>,
     client: reqwest::Client,
     interval: Duration,
+    decode_interval: Option<Duration>,
     tx: watch::Sender<HashMap<String, isize>>,
     rx: watch::Receiver<HashMap<String, isize>>,
     monitor_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -283,6 +344,7 @@ impl LoadMonitor {
         policy_registry: Arc<PolicyRegistry>,
         client: reqwest::Client,
         interval_secs: u64,
+        decode_interval_ms: Option<u64>,
     ) -> Self {
         let (tx, rx) = watch::channel(HashMap::new());
 
@@ -291,6 +353,7 @@ impl LoadMonitor {
             policy_registry,
             client,
             interval: Duration::from_secs(interval_secs),
+            decode_interval: decode_interval_ms.map(Duration::from_millis),
             tx,
             rx,
             monitor_handle: Arc::new(Mutex::new(None)),
@@ -313,10 +376,25 @@ impl LoadMonitor {
         let policy_registry = Arc::clone(&self.policy_registry);
         let client = self.client.clone();
         let interval = self.interval;
+        let decode_interval = self.decode_interval;
         let tx = self.tx.clone();
 
         let handle = tokio::spawn(async move {
-            Self::monitor_loop(worker_registry, policy_registry, client, interval, tx).await;
+            let policy_monitor = Self::monitor_loop(
+                Arc::clone(&worker_registry),
+                policy_registry,
+                client.clone(),
+                interval,
+                tx,
+            );
+            if let Some(decode_interval) = decode_interval {
+                tokio::join!(
+                    policy_monitor,
+                    Self::decode_monitor_loop(worker_registry, client, decode_interval)
+                );
+            } else {
+                policy_monitor.await;
+            }
         });
 
         *handle_guard = Some(handle);
@@ -377,6 +455,57 @@ impl LoadMonitor {
         }
     }
 
+    async fn decode_monitor_loop(
+        worker_registry: Arc<WorkerRegistry>,
+        client: reqwest::Client,
+        interval: Duration,
+    ) {
+        info!(?interval, "Starting decode load monitoring");
+        let mut interval_timer = tokio::time::interval(interval);
+
+        loop {
+            interval_timer.tick().await;
+            Self::refresh_decode_loads_once(Arc::clone(&worker_registry), client.clone()).await;
+        }
+    }
+
+    async fn refresh_decode_loads_once(
+        worker_registry: Arc<WorkerRegistry>,
+        client: reqwest::Client,
+    ) {
+        let workers = worker_registry
+            .get_decode_workers()
+            .into_iter()
+            .filter(|worker| worker.is_available())
+            .collect::<Vec<_>>();
+
+        let mut observations = FuturesUnordered::new();
+        for worker in workers {
+            let client = client.clone();
+            observations.push(async move {
+                let result = WorkerManager::get_worker_load_metrics(worker.as_ref(), &client).await;
+                (worker, result, Instant::now())
+            });
+        }
+
+        while let Some((worker, result, observed_at)) = observations.next().await {
+            match result {
+                Ok(load) => worker_registry.update_decode_load(
+                    worker.url(),
+                    DecodeLoadSnapshot {
+                        token_usage: load.token_usage,
+                        observed_at,
+                    },
+                ),
+                Err(error) => warn!(
+                    worker = %worker.url(),
+                    %error,
+                    "Failed to refresh decode worker load; retaining previous snapshot"
+                ),
+            }
+        }
+    }
+
     pub async fn is_running(&self) -> bool {
         let handle_guard = self.monitor_handle.lock().await;
         handle_guard.is_some()
@@ -390,5 +519,201 @@ impl Drop for LoadMonitor {
                 handle.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use serde_json::json;
+
+    use super::*;
+    use crate::core::{BasicWorkerBuilder, WorkerRegistry};
+
+    #[tokio::test]
+    async fn get_load_uses_management_url_and_preserves_worker_identity() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let management_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(
+                        "/get_load",
+                        get(|| async { Json(json!([{"num_tokens": 7}, {"num_tokens": 5}])) }),
+                    )
+                    .route(
+                        "/v1/loads",
+                        get(|| async {
+                            Json(json!({
+                                "loads": [
+                                    {"num_running_reqs": 2, "num_waiting_reqs": 1, "token_usage": 0.75},
+                                    {"num_running_reqs": 3, "num_waiting_reqs": 1, "token_usage": 0.9}
+                                ]
+                            }))
+                        }),
+                    )
+                    .route("/metrics", get(|| async { "worker_metric 1\n" }))
+                    .route("/flush_cache", post(|| async { Json(json!({"ok": true})) })),
+            )
+            .await
+            .unwrap();
+        });
+
+        let inference_url = "http://127.0.0.1:1";
+        let worker = Arc::new(
+            BasicWorkerBuilder::new(inference_url)
+                .management_url(management_url)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(worker);
+
+        let result = WorkerManager::get_all_worker_loads(&registry, &reqwest::Client::new()).await;
+
+        assert_eq!(result.successful, 1);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.loads[0].worker, inference_url);
+        assert_eq!(result.loads[0].load, 12);
+
+        let worker = registry.get_all().pop().unwrap();
+        let load = WorkerManager::get_worker_load_metrics(worker.as_ref(), &reqwest::Client::new())
+            .await
+            .unwrap();
+        assert_eq!(load.token_usage, 0.9);
+
+        let workers = registry.get_all();
+        let metrics = fan_out(
+            &workers,
+            &reqwest::Client::new(),
+            "metrics",
+            reqwest::Method::GET,
+        )
+        .await;
+        assert!(metrics[0].result.as_ref().unwrap().status().is_success());
+        assert_eq!(metrics[0].url, inference_url);
+
+        let flush = fan_out(
+            &workers,
+            &reqwest::Client::new(),
+            "flush_cache",
+            reqwest::Method::POST,
+        )
+        .await;
+        assert!(flush[0].result.as_ref().unwrap().status().is_success());
+        assert_eq!(flush[0].url, inference_url);
+
+        let monitor = LoadMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin)),
+            reqwest::Client::new(),
+            60,
+            Some(10),
+        );
+        monitor.start().await;
+        let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(snapshot) = registry.get_decode_load(inference_url) {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot.token_usage, 0.9);
+        monitor.stop().await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn decode_load_snapshot_is_published_without_waiting_for_slow_worker() {
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_management_url = format!("http://{}", fast_listener.local_addr().unwrap());
+        let fast_server = tokio::spawn(async move {
+            axum::serve(
+                fast_listener,
+                Router::new().route(
+                    "/v1/loads",
+                    get(|| async { Json(json!({"loads": [{"token_usage": 0.4}]})) }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let release_slow_worker = Arc::new(tokio::sync::Notify::new());
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_management_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let slow_notify = Arc::clone(&release_slow_worker);
+        let slow_server = tokio::spawn(async move {
+            axum::serve(
+                slow_listener,
+                Router::new().route(
+                    "/v1/loads",
+                    get(move || {
+                        let slow_notify = Arc::clone(&slow_notify);
+                        async move {
+                            slow_notify.notified().await;
+                            Json(json!({"loads": [{"token_usage": 0.8}]}))
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::new(
+            BasicWorkerBuilder::new("http://fast-inference")
+                .management_url(fast_management_url)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        ));
+        registry.register(Arc::new(
+            BasicWorkerBuilder::new("http://slow-inference")
+                .management_url(slow_management_url)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        ));
+
+        let refresh_registry = Arc::clone(&registry);
+        let refresh = tokio::spawn(async move {
+            LoadMonitor::refresh_decode_loads_once(refresh_registry, reqwest::Client::new()).await;
+        });
+
+        let fast_snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(snapshot) = registry.get_decode_load("http://fast-inference") {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fast_snapshot.token_usage, 0.4);
+        assert!(!refresh.is_finished());
+
+        release_slow_worker.notify_one();
+        refresh.await.unwrap();
+        assert_eq!(
+            registry
+                .get_decode_load("http://slow-inference")
+                .unwrap()
+                .token_usage,
+            0.8
+        );
+
+        fast_server.abort();
+        slow_server.abort();
     }
 }

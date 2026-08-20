@@ -88,6 +88,21 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn pd_decode_pushback_max_active_requests(mut self, max: Option<usize>) -> Self {
+        self.config.pd_decode_pushback_max_active_requests = max;
+        self
+    }
+
+    pub fn pd_decode_pushback_max_token_usage(mut self, max: Option<f64>) -> Self {
+        self.config.pd_decode_pushback_max_token_usage = max;
+        self
+    }
+
+    pub fn pd_decode_pushback_poll_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.config.pd_decode_pushback_poll_interval_ms = interval_ms;
+        self
+    }
+
     pub fn mode(mut self, mode: RoutingMode) -> Self {
         self.config.mode = mode;
         self
@@ -271,6 +286,12 @@ impl RouterConfigBuilder {
 
     pub fn health_check_config(mut self, health_check: HealthCheckConfig) -> Self {
         self.config.health_check = health_check;
+        self
+    }
+
+    /// Use a separate port for worker management endpoints such as `/health` and `/get_load`.
+    pub fn worker_management_port(mut self, port: Option<u16>) -> Self {
+        self.config.worker_management_port = port;
         self
     }
 

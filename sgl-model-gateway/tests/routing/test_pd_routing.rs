@@ -248,6 +248,7 @@ mod pd_routing_unit_tests {
                     policy_registry.clone(),
                     client.clone(),
                     config.worker_startup_check_interval_secs,
+                    None,
                 )));
 
                 // Create empty OnceLock for worker job queue, workflow engines, and mcp manager

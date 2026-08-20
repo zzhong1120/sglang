@@ -105,12 +105,17 @@ impl StepExecutor<LocalWorkerWorkflowData> for DetectConnectionModeStep {
 
         // Try both protocols in parallel
         let url = config.url.clone();
+        let management_url = context
+            .data
+            .management_url
+            .clone()
+            .unwrap_or_else(|| url.clone());
         let timeout = config.health_check_timeout_secs;
         let client = &app_context.client;
         let runtime_type = config.runtime.as_deref();
 
         let (http_result, grpc_result) = tokio::join!(
-            try_http_health_check(&url, timeout, client),
+            try_http_health_check(&management_url, timeout, client),
             try_grpc_health_check(&url, timeout, runtime_type)
         );
 

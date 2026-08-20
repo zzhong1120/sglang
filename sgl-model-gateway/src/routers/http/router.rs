@@ -78,20 +78,27 @@ impl Router {
         })
     }
 
-    fn select_first_worker(&self) -> Result<String, String> {
+    fn select_first_worker(&self, use_management_url: bool) -> Result<String, String> {
         let workers = self.worker_registry.get_all();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
         if healthy_workers.is_empty() {
             Err("No workers are available".to_string())
+        } else if use_management_url {
+            Ok(healthy_workers[0].management_url().to_string())
         } else {
             Ok(healthy_workers[0].url().to_string())
         }
     }
 
-    async fn proxy_get_request(&self, req: Request<Body>, endpoint: &str) -> Response {
+    async fn proxy_get_request(
+        &self,
+        req: Request<Body>,
+        endpoint: &str,
+        use_management_url: bool,
+    ) -> Response {
         let headers = header_utils::copy_request_headers(&req);
 
-        match self.select_first_worker() {
+        match self.select_first_worker(use_management_url) {
             Ok(worker_url) => {
                 let mut request_builder = self.client.get(format!("{}/{}", worker_url, endpoint));
                 for (name, value) in headers {
@@ -724,19 +731,19 @@ impl RouterTrait for Router {
     }
 
     async fn health_generate(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "health_generate").await
+        self.proxy_get_request(req, "health_generate", true).await
     }
 
     async fn get_server_info(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "get_server_info").await
+        self.proxy_get_request(req, "get_server_info", false).await
     }
 
     async fn get_models(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "v1/models").await
+        self.proxy_get_request(req, "v1/models", false).await
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "get_model_info").await
+        self.proxy_get_request(req, "get_model_info", false).await
     }
 
     async fn route_generate(
@@ -919,7 +926,7 @@ mod tests {
     #[test]
     fn test_select_first_worker_regular() {
         let router = create_test_regular_router();
-        let result = router.select_first_worker();
+        let result = router.select_first_worker(false);
 
         assert!(result.is_ok());
         let url = result.unwrap();
@@ -930,7 +937,7 @@ mod tests {
     #[test]
     fn test_select_first_worker_with_unhealthy_worker() {
         let router = create_test_unhealthy_router();
-        let result = router.select_first_worker();
+        let result = router.select_first_worker(false);
 
         assert!(result.is_ok());
         let url = result.unwrap();

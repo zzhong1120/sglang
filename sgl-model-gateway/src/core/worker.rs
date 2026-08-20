@@ -113,6 +113,28 @@ impl fmt::Debug for WorkerRoutingKeyLoad {
 pub trait Worker: Send + Sync + fmt::Debug {
     /// Get the worker's URL
     fn url(&self) -> &str;
+
+    /// Get the base URL for operational endpoints such as `/health` and `/get_load`.
+    /// Workers without a separate management endpoint use their inference URL.
+    fn management_url(&self) -> &str {
+        let url = self
+            .metadata()
+            .management_url
+            .as_deref()
+            .unwrap_or_else(|| self.url());
+
+        // DP-aware worker identities append `@<rank>` to the routable URL.
+        // Preserve the previous health-check behavior by stripping that suffix
+        // when no explicit management URL was supplied.
+        if let Some((base_url, rank)) = url.rsplit_once('@') {
+            if rank.parse::<usize>().is_ok() {
+                return base_url;
+            }
+        }
+
+        url
+    }
+
     /// Get the worker's API key
     fn api_key(&self) -> &Option<String>;
     /// Get the worker's type (Regular, Prefill, or Decode)
@@ -553,6 +575,8 @@ impl Default for HealthConfig {
 pub struct WorkerMetadata {
     /// Worker URL
     pub url: String,
+    /// Optional base URL for operational endpoints such as `/health` and `/get_load`.
+    pub management_url: Option<String>,
     /// Worker type
     pub worker_type: WorkerType,
     /// Connection mode
@@ -922,8 +946,11 @@ impl Worker for BasicWorker {
     async fn http_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
 
-        let url = self.normalised_url()?;
-        let health_url = format!("{}{}", url, self.metadata.health_config.endpoint);
+        let health_url = format!(
+            "{}{}",
+            self.management_url(),
+            self.metadata.health_config.endpoint
+        );
 
         let mut req = WORKER_CLIENT.get(&health_url).timeout(timeout);
         if let Some(api_key) = &self.metadata.api_key {
@@ -1648,6 +1675,34 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[tokio::test]
+    async fn test_health_check_uses_management_url() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        use crate::core::BasicWorkerBuilder;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let management_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new().route("/health", get(|| async { StatusCode::OK })),
+            )
+            .await
+            .unwrap();
+        });
+
+        let worker = BasicWorkerBuilder::new("http://127.0.0.1:1")
+            .management_url(management_url.clone())
+            .build();
+
+        assert_eq!(worker.url(), "http://127.0.0.1:1");
+        assert_eq!(worker.management_url(), management_url);
+        assert!(worker.check_health_async().await.is_ok());
+
+        server.abort();
+    }
+
     #[test]
     fn test_load_counter_performance() {
         use std::time::Instant;
@@ -1944,6 +1999,7 @@ mod tests {
     fn test_worker_metadata_empty_models_accepts_all() {
         let metadata = WorkerMetadata {
             url: "http://test:8080".to_string(),
+            management_url: None,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),
@@ -1974,6 +2030,7 @@ mod tests {
 
         let metadata = WorkerMetadata {
             url: "http://test:8080".to_string(),
+            management_url: None,
             worker_type: WorkerType::Regular,
             connection_mode: ConnectionMode::Http,
             runtime_type: RuntimeType::default(),

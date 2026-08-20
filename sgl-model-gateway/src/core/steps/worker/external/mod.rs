@@ -108,10 +108,12 @@ pub fn create_external_worker_workflow() -> WorkflowDefinition<ExternalWorkerWor
 /// Helper to create initial workflow data for external worker registration
 pub fn create_external_worker_workflow_data(
     config: WorkerConfigRequest,
+    management_url: Option<String>,
     app_context: Arc<AppContext>,
 ) -> ExternalWorkerWorkflowData {
     ExternalWorkerWorkflowData {
         config,
+        management_url,
         model_cards: Vec::new(),
         workers: None,
         labels: std::collections::HashMap::new(),

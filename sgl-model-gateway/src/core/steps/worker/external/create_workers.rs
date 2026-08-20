@@ -88,6 +88,10 @@ impl StepExecutor<ExternalWorkerWorkflowData> for CreateExternalWorkersStep {
                 .circuit_breaker_config(circuit_breaker_config.clone())
                 .health_config(health_config.clone());
 
+            if let Some(management_url) = &context.data.management_url {
+                builder = builder.management_url(management_url.clone());
+            }
+
             if let Some(ref api_key) = config.api_key {
                 builder = builder.api_key(api_key.clone());
             }
@@ -125,6 +129,10 @@ impl StepExecutor<ExternalWorkerWorkflowData> for CreateExternalWorkersStep {
                     .runtime_type(RuntimeType::External)
                     .circuit_breaker_config(circuit_breaker_config.clone())
                     .health_config(health_config.clone());
+
+                if let Some(management_url) = &context.data.management_url {
+                    builder = builder.management_url(management_url.clone());
+                }
 
                 if let Some(ref api_key) = config.api_key {
                     builder = builder.api_key(api_key.clone());
