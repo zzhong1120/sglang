@@ -43,6 +43,7 @@ use crate::{
     protocols::{
         chat::ChatCompletionRequest,
         classify::ClassifyRequest,
+        common::StreamOptions,
         completion::CompletionRequest,
         embedding::EmbeddingRequest,
         generate::GenerateRequest,
@@ -80,6 +81,20 @@ pub struct AppState {
 
 const ROMA_ENGINE_CHAT_COMPLETIONS_PATH: &str = "/v1/engines/roma/chat/completions";
 const ROMA_ENGINE_COMPLETIONS_PATH: &str = "/v1/engines/roma/completions";
+
+/// Request usage data in the final chunk of every streamed chat completion.
+///
+/// `stream_options` is only valid for streaming requests, so leave non-streaming
+/// chat completions unchanged.
+fn enable_stream_usage(body: &mut ChatCompletionRequest) {
+    if body.stream {
+        body.stream_options
+            .get_or_insert(StreamOptions {
+                include_usage: None,
+            })
+            .include_usage = Some(true);
+    }
+}
 
 async fn parse_function_call(
     State(state): State<Arc<AppState>>,
@@ -194,9 +209,10 @@ async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     mut headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
-    ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
+    ValidatedJson(mut body): ValidatedJson<ChatCompletionRequest>,
 ) -> Response {
     ensure_request_id_header(&mut headers, request_id);
+    enable_stream_usage(&mut body);
     state
         .router
         .route_chat(Some(&headers), &body, Some(&body.model))
@@ -207,9 +223,10 @@ async fn v1_engine_chat_completions(
     State(state): State<Arc<AppState>>,
     mut headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
-    ValidatedJson(body): ValidatedJson<ChatCompletionRequest>,
+    ValidatedJson(mut body): ValidatedJson<ChatCompletionRequest>,
 ) -> Response {
     ensure_request_id_header(&mut headers, request_id);
+    enable_stream_usage(&mut body);
     state
         .router
         .route_chat_path(
@@ -1225,4 +1242,59 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
     };
 
     cors.max_age(Duration::from_secs(3600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat_request(stream: bool, stream_options: Option<Value>) -> ChatCompletionRequest {
+        let mut request = json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "stream": stream,
+        });
+        if let Some(stream_options) = stream_options {
+            request["stream_options"] = stream_options;
+        }
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[test]
+    fn enable_stream_usage_adds_stream_options_for_streaming_chat() {
+        let mut request = chat_request(true, None);
+
+        enable_stream_usage(&mut request);
+
+        assert_eq!(
+            request
+                .stream_options
+                .and_then(|options| options.include_usage),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn enable_stream_usage_overrides_disabled_usage() {
+        let mut request = chat_request(true, Some(json!({"include_usage": false})));
+
+        enable_stream_usage(&mut request);
+
+        assert_eq!(
+            request
+                .stream_options
+                .and_then(|options| options.include_usage),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn enable_stream_usage_leaves_non_streaming_chat_unchanged() {
+        let mut request = chat_request(false, None);
+
+        enable_stream_usage(&mut request);
+
+        assert!(request.stream_options.is_none());
+    }
 }
