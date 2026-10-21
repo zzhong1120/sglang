@@ -24,7 +24,7 @@ class OpenAIDataset(BaseDataset):
         )
 
     def load(
-        self, tokenizer: PreTrainedTokenizerBase, model_id=None
+        self, tokenizer: Optional[PreTrainedTokenizerBase], model_id=None
     ) -> List[DatasetRow]:
         return sample_openai_requests(
             dataset_path=self.dataset_path,
@@ -37,7 +37,7 @@ class OpenAIDataset(BaseDataset):
 def sample_openai_requests(
     dataset_path: str,
     num_requests: int,
-    tokenizer: PreTrainedTokenizerBase,
+    tokenizer: Optional[PreTrainedTokenizerBase],
     fixed_output_len: Optional[int] = None,
 ) -> List[DatasetRow]:
     """
@@ -76,22 +76,28 @@ def sample_openai_requests(
             continue
 
         # Use max_tokens from the request, or fall back to fixed_output_len
-        output_len = fixed_output_len or data.get("max_tokens", 256)
+        output_len = fixed_output_len or data.get(
+            "max_completion_tokens", data.get("max_tokens", 256)
+        )
 
         # Extract extra request body parameters (tools, temperature, top_p, etc.)
         extra_body = {k: v for k, v in data.items() if k not in EXCLUDED_FIELDS}
 
         # Calculate prompt length by applying chat template
         # This includes the messages but not the tools
-        prompt_len = len(
-            tokenizer.apply_chat_template(
-                messages, tokenize=True, add_generation_prompt=True
+        prompt_len = (
+            None
+            if tokenizer is None
+            else len(
+                tokenizer.apply_chat_template(
+                    messages, tokenize=True, add_generation_prompt=True
+                )
             )
         )
 
         # If tools are present, we need to add their token count
         # Tools are sent as part of the request and count toward input tokens
-        if "tools" in extra_body:
+        if tokenizer is not None and "tools" in extra_body:
             # Encode tools as JSON string to estimate token count
             tools_str = json.dumps(extra_body["tools"])
             tools_tokens = len(tokenizer.encode(tools_str))
@@ -108,6 +114,9 @@ def sample_openai_requests(
         )
 
     print(f"Loaded {len(filtered_dataset)} OpenAI-format requests")
-    print(f"#Input tokens: {np.sum([x.prompt_len for x in filtered_dataset])}")
-    print(f"#Output tokens: {np.sum([x.output_len for x in filtered_dataset])}")
+    if tokenizer is not None:
+        print(f"#Input tokens: {np.sum([x.prompt_len for x in filtered_dataset])}")
+    print(
+        f"#Requested output token limits: {np.sum([x.output_len for x in filtered_dataset])}"
+    )
     return filtered_dataset

@@ -629,97 +629,50 @@ impl PDRouter {
         response
     }
 
-    async fn handle_decode_error_response(
-        &self,
-        res: reqwest::Response,
-        context: &PDRequestContext<'_>,
-        prefill: Arc<dyn Worker>,
-        decode: Arc<dyn Worker>,
-    ) -> Response {
+    async fn handle_decode_error_response(&self, res: reqwest::Response) -> Response {
         let status = res.status();
 
-        if context.is_stream {
-            // Handle streaming error response
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-            let error_payload = match res.bytes().await {
-                Ok(error_body) => {
-                    if let Ok(error_json) = serde_json::from_slice::<Value>(&error_body) {
-                        json!({ "message": error_json, "status": status.as_u16() })
-                    } else {
-                        json!({ "message": String::from_utf8_lossy(&error_body).to_string(), "status": status.as_u16() })
-                    }
-                }
-                Err(e) => {
-                    json!({ "message": format!("Decode server error: {}", e), "status": status.as_u16() })
-                }
-            };
-
-            let sse_data = format!(
-                "data: {{'error': {}}}",
-                serde_json::to_string(&error_payload).unwrap_or_default()
-            );
-            let error_stream = tokio_stream::once(Ok(axum::body::Bytes::from(sse_data)));
-
-            let decode_url = decode.url().to_string();
-            self.create_streaming_response(
-                error_stream,
-                status,
-                None,
-                context.return_logprob,
-                Some(decode_url),
-                Some(response_headers),
-                prefill,
-                decode,
-                None,
-            )
-        } else {
-            // Handle non-streaming error response
-            match res.bytes().await {
-                Ok(error_body) => {
-                    // Try to parse error message from body, fallback to status-based error
-                    let error_message = if let Ok(error_json) =
-                        serde_json::from_slice::<Value>(&error_body)
+        // HTTP errors precede streaming; return JSON without reusing the worker's Content-Length.
+        match res.bytes().await {
+            Ok(error_body) => {
+                // Try to parse error message from body, fallback to status-based error
+                let error_message = if let Ok(error_json) =
+                    serde_json::from_slice::<Value>(&error_body)
+                {
+                    if let Some(msg) = error_json
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
                     {
-                        if let Some(msg) = error_json
-                            .get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(|m| m.as_str())
-                        {
-                            msg.to_string()
-                        } else if let Some(msg) = error_json.get("message").and_then(|m| m.as_str())
-                        {
-                            msg.to_string()
-                        } else {
-                            String::from_utf8_lossy(&error_body).to_string()
-                        }
+                        msg.to_string()
+                    } else if let Some(msg) = error_json.get("message").and_then(|m| m.as_str()) {
+                        msg.to_string()
                     } else {
                         String::from_utf8_lossy(&error_body).to_string()
-                    };
+                    }
+                } else {
+                    String::from_utf8_lossy(&error_body).to_string()
+                };
 
-                    let status_code = StatusCode::from_u16(status.as_u16())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let error_code = match status_code {
-                        StatusCode::BAD_REQUEST => "decode_bad_request",
-                        StatusCode::NOT_FOUND => "decode_not_found",
-                        StatusCode::TOO_MANY_REQUESTS => "decode_too_many_requests",
-                        StatusCode::INTERNAL_SERVER_ERROR => "decode_internal_error",
-                        StatusCode::SERVICE_UNAVAILABLE => "decode_unavailable",
-                        StatusCode::BAD_GATEWAY => "decode_bad_gateway",
-                        _ => "decode_error",
-                    };
+                let status_code = StatusCode::from_u16(status.as_u16())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let error_code = match status_code {
+                    StatusCode::BAD_REQUEST => "decode_bad_request",
+                    StatusCode::NOT_FOUND => "decode_not_found",
+                    StatusCode::TOO_MANY_REQUESTS => "decode_too_many_requests",
+                    StatusCode::INTERNAL_SERVER_ERROR => "decode_internal_error",
+                    StatusCode::SERVICE_UNAVAILABLE => "decode_unavailable",
+                    StatusCode::BAD_GATEWAY => "decode_bad_gateway",
+                    _ => "decode_error",
+                };
 
-                    Self::create_decode_error_response(status_code, error_code, error_message)
-                }
-                Err(e) => {
-                    let error_message = format!("Decode server error: {}", e);
-                    let status_code = StatusCode::from_u16(status.as_u16())
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    Self::create_decode_error_response(
-                        status_code,
-                        "decode_read_failed",
-                        error_message,
-                    )
-                }
+                Self::create_decode_error_response(status_code, error_code, error_message)
+            }
+            Err(e) => {
+                let error_message = format!("Decode server error: {}", e);
+                let status_code = StatusCode::from_u16(status.as_u16())
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                Self::create_decode_error_response(status_code, "decode_read_failed", error_message)
             }
         }
     }
@@ -827,9 +780,7 @@ impl PDRouter {
                         status
                     );
 
-                    return self
-                        .handle_decode_error_response(res, &context, prefill, decode)
-                        .await;
+                    return self.handle_decode_error_response(res).await;
                 }
 
                 // Process prefill response
@@ -991,9 +942,7 @@ impl PDRouter {
                         status
                     );
 
-                    return self
-                        .handle_decode_error_response(res, &context, prefill, decode)
-                        .await;
+                    return self.handle_decode_error_response(res).await;
                 }
 
                 if context.is_stream {
@@ -2128,6 +2077,133 @@ mod tests {
             decode_pushback_max_active_requests: None,
             decode_pushback_max_token_usage: None,
             decode_pushback_snapshot_ttl: Duration::from_secs(3),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_decode_only_http_errors_are_complete_json_for_both_stream_modes() {
+        let grok_error = r#"{"code":"invalid-argument","error":"This model does not support `reasoning_effort` value `none`."}"#;
+        assert_eq!(grok_error.len(), 98);
+
+        for (status, worker_body, expected_message, expected_code) in [
+            (
+                StatusCode::BAD_REQUEST,
+                grok_error,
+                grok_error,
+                "decode_bad_request",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"Invalid argument"}}"#,
+                "Invalid argument",
+                "decode_bad_request",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many requests",
+                "Too many requests",
+                "decode_too_many_requests",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let worker_url = format!("http://{}", listener.local_addr().unwrap());
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(body["bootstrap_host"], "127.0.0.1");
+                    assert!(body.get("bootstrap_port").is_none());
+                    assert!(body.get("bootstrap_room").is_none());
+                    (
+                        status,
+                        [
+                            ("content-type", "application/json"),
+                            ("content-length", &worker_body.len().to_string()),
+                        ],
+                        worker_body,
+                    )
+                        .into_response()
+                }),
+            );
+            let worker_server =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let router = Arc::new(create_test_pd_router());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let router_url = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            let app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let router = router.clone();
+                    let worker_url = worker_url.clone();
+                    async move {
+                        let prefill: Arc<dyn Worker> = Arc::from(create_test_worker(
+                            "http://127.0.0.1:1".to_string(),
+                            WorkerType::Prefill {
+                                bootstrap_port: None,
+                            },
+                            true,
+                        ));
+                        let decode: Arc<dyn Worker> =
+                            Arc::from(create_test_worker(worker_url, WorkerType::Decode, true));
+                        let context = PDRequestContext {
+                            route: "/v1/chat/completions",
+                            batch_size: None,
+                            is_stream: body["stream"].as_bool().unwrap(),
+                            return_logprob: false,
+                            request_text: None,
+                            model_id: None,
+                            headers: None,
+                        };
+                        let body = PDRouter::inject_bootstrap_host_only_into_value(
+                            body,
+                            prefill.as_ref(),
+                            None,
+                        )
+                        .unwrap();
+                        router
+                            .execute_decode_only_dispatch_internal(
+                                None,
+                                body,
+                                context,
+                                prefill,
+                                decode,
+                                None,
+                                Instant::now(),
+                            )
+                            .await
+                    }
+                }),
+            );
+            let router_server =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            for stream in [false, true] {
+                let response = Client::new()
+                    .post(&router_url)
+                    .json(&json!({
+                        "model": "grok-4.6",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "reasoning_effort": "none",
+                        "stream": stream,
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+                assert_eq!(response.headers()[HEADER_X_SMG_ERROR_CODE], expected_code);
+                let content_length = response.content_length().unwrap();
+                let body = response.bytes().await.unwrap();
+                assert_eq!(content_length, body.len() as u64);
+                let error: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(error["error"]["message"], expected_message);
+                assert_eq!(error["error"]["code"], expected_code);
+            }
+            router_server.abort();
+            worker_server.abort();
         }
     }
 

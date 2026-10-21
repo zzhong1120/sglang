@@ -85,7 +85,7 @@ def _create_bench_client_session():
 class RequestFuncInput:
     prompt: Union[str, List[str], List[Dict[str, str]]]
     api_url: str
-    prompt_len: int
+    prompt_len: Optional[int]
     output_len: int
     model: str
     lora_name: str
@@ -103,10 +103,34 @@ class RequestFuncOutput:
     ttft: float = 0.0  # Time to first token
     itl: List[float] = field(default_factory=list)  # List of inter-token latencies
     text_chunks: List[str] = field(default_factory=list)
-    prompt_len: int = 0
+    prompt_len: Optional[int] = 0
     error: str = ""
-    output_len: int = 0
+    output_len: Optional[int] = 0
     start_time: float = 0.0
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    reasoning_tokens: Optional[int] = None  # Subset of completion_tokens, never added again.
+    response_status: Optional[str] = None
+    incomplete_reason: Optional[str] = None
+    reasoning_effort: Optional[str] = None
+    has_encrypted_reasoning: bool = False
+    first_content_arrival: Optional[float] = None
+    last_content_arrival: Optional[float] = None
+
+    @property
+    def average_inter_token_latency(self) -> Optional[float]:
+        # An estimate: chunks can contain multiple tokens or omit reasoning tokens.
+        if (
+            self.success
+            and self.first_content_arrival is not None
+            and self.last_content_arrival is not None
+            and self.completion_tokens is not None
+            and self.completion_tokens > 1
+        ):
+            return (self.last_content_arrival - self.first_content_arrival) / (
+                self.completion_tokens - 1
+            )
+        return None
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
@@ -440,11 +464,111 @@ async def async_request_openai_completions(
     return output
 
 
+def _chat_content(message: Dict[str, Any]) -> str:
+    return (message.get("reasoning_content") or message.get("reasoning") or "") + (
+        message.get("content") or ""
+    )
+
+
+def _record_chat_usage(output: RequestFuncOutput, data: Dict[str, Any], responses_api=False):
+    usage = data.get("usage") or {}
+    for name, source in (
+        ("prompt_tokens", "input_tokens" if responses_api else "prompt_tokens"),
+        ("completion_tokens", "output_tokens" if responses_api else "completion_tokens"),
+    ):
+        # Both APIs' output totals include reasoning and other non-visible tokens.
+        count = usage.get(source)
+        if type(count) is int and count >= 0:
+            setattr(output, name, count)
+    details = usage.get(
+        "output_tokens_details" if responses_api else "completion_tokens_details"
+    ) or {}
+    reasoning = details.get("reasoning_tokens")
+    if type(reasoning) is int and reasoning >= 0:
+        output.reasoning_tokens = reasoning
+
+
+def _responses_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Adapt the existing OpenAI text-chat dataset to Responses request fields."""
+    payload = deepcopy(payload)
+    messages = payload.pop("messages")
+    # Text chat history is supported directly by Responses easy input messages.
+    # Reject other Chat formats rather than silently changing their meaning.
+    if any(
+        message.get("role") not in ("system", "developer", "user", "assistant")
+        or not isinstance(message.get("content"), str)
+        or message.get("tool_calls")
+        for message in messages
+    ):
+        raise ValueError("Responses benchmark requires text messages without tool-call history")
+    payload.setdefault("input", messages)
+    limit = payload.pop("max_completion_tokens")
+    payload.setdefault("max_output_tokens", limit)
+    payload.pop("stream_options", None)  # Usage arrives in the terminal Response object.
+    payload.setdefault("store", False)
+    if "reasoning_effort" in payload:
+        effort = payload.pop("reasoning_effort")
+        payload.setdefault("reasoning", {})
+        payload["reasoning"].setdefault("effort", effort)
+    if "tools" in payload:
+        payload["tools"] = [
+            {"type": "function", "strict": False, **tool["function"]}
+            if tool.get("type") == "function" and "function" in tool else tool
+            for tool in payload["tools"]
+        ]
+    choice = payload.get("tool_choice")
+    if isinstance(choice, dict) and "function" in choice:
+        payload["tool_choice"] = {"type": "function", "name": choice["function"]["name"]}
+    if "response_format" in payload:
+        response_format = payload.pop("response_format")
+        if response_format.get("type") == "json_schema":
+            response_format = {"type": "json_schema", **response_format["json_schema"]}
+        payload.setdefault("text", {}).setdefault("format", response_format)
+    if payload.pop("n", 1) != 1:
+        raise ValueError("Responses supports only one generation per request (n=1)")
+    if payload.get("background"):
+        raise ValueError("Background Responses are not supported by this latency benchmark")
+    return payload
+
+
+def _record_response_details(output: RequestFuncOutput, response: Dict[str, Any]):
+    output.response_status = response.get("status")
+    output.incomplete_reason = (response.get("incomplete_details") or {}).get("reason")
+    output.reasoning_effort = (response.get("reasoning") or {}).get("effort")
+    output.has_encrypted_reasoning = any(
+        item.get("type") == "reasoning" and bool(item.get("encrypted_content"))
+        for item in response.get("output", [])
+    )
+
+
+def _check_response_status(response: Dict[str, Any]):
+    status = response.get("status")
+    if status == "completed":
+        return
+    # Hitting the requested output limit is a normal benchmark outcome.
+    if status == "incomplete" and (response.get("incomplete_details") or {}).get(
+        "reason"
+    ) in ("max_output_tokens", "max_tokens"):
+        return
+    raise ValueError(f"Responses request did not complete: {status}: "
+                     f"{response.get('error') or response.get('incomplete_details')}")
+
+
+async def async_request_openai_responses(
+    request_func_input: RequestFuncInput, pbar: Optional[tqdm] = None
+) -> RequestFuncOutput:
+    return await async_request_openai_chat_completions(
+        request_func_input, pbar, responses_api=True
+    )
+
+
 async def async_request_openai_chat_completions(
     request_func_input: RequestFuncInput,
     pbar: Optional[tqdm] = None,
+    *,
+    responses_api: bool = False,
 ) -> RequestFuncOutput:
-    """Makes a request to the OpenAI Chat Completions API.
+    """Makes a request to OpenAI Chat Completions (or Responses via its wrapper).
 
     Handles both streaming and non-streaming responses, including support
     for image data in messages. Calculates and returns various performance
@@ -459,9 +583,7 @@ async def async_request_openai_chat_completions(
                            latency, TTFT, ITL, and success status.
     """
     api_url = request_func_input.api_url
-    assert api_url.endswith(
-        "chat/completions"
-    ), "OpenAI Chat Completions API URL must end with 'chat/completions'."
+    assert api_url.endswith("responses" if responses_api else "chat/completions")
 
     # TODO put it to other functions when `pbar` logic is refactored
     if getattr(args, "print_requests", False):
@@ -504,17 +626,25 @@ async def async_request_openai_chat_completions(
         }
 
         # Add temperature default only if not specified in extra_request_body
-        if "temperature" not in request_func_input.extra_request_body:
+        if not responses_api and "temperature" not in request_func_input.extra_request_body:
             payload["temperature"] = 0.0
 
         # Add ignore_eos default only if not specified in extra_request_body
         # Default to False for more realistic behavior (respect EOS tokens)
-        if "ignore_eos" not in request_func_input.extra_request_body:
+        if (
+            "ignore_eos" not in request_func_input.extra_request_body
+            and not getattr(args, "skip_tokenizer", False)
+        ):
             payload["ignore_eos"] = not args.disable_ignore_eos
 
         # Merge in extra parameters (tools, temperature, top_p, etc.)
         # These will override defaults if present
         payload.update(request_func_input.extra_request_body)
+
+        if responses_api:
+            payload = _responses_payload(payload)
+        elif payload["stream"]:
+            payload.setdefault("stream_options", {"include_usage": True})
 
         # hack to accommodate different LoRA conventions between SGLang and vLLM.
         if request_func_input.lora_name:
@@ -538,44 +668,82 @@ async def async_request_openai_chat_completions(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    if args.disable_stream:
+                    if not payload["stream"]:
                         # Non-streaming response
                         response_json = await response.json()
-                        output.generated_text = response_json["choices"][0]["message"][
-                            "content"
-                        ]
+                        if responses_api:
+                            _record_response_details(output, response_json)
+                            _record_chat_usage(output, response_json, True)
+                            _check_response_status(response_json)
+                            output.generated_text = "".join(
+                                part.get("text", "")
+                                for item in response_json.get("output", [])
+                                for part in (item.get("content", []) + item.get("summary", []))
+                                if part.get("type") in ("output_text", "reasoning_text", "summary_text")
+                            )
+                        else:
+                            output.generated_text = _chat_content(
+                                response_json["choices"][0]["message"]
+                            )
                         output.success = True
                         output.latency = time.perf_counter() - st
                         output.ttft = (
                             output.latency
                         )  # For non-streaming, TTFT = total latency
-                        output.output_len = response_json.get("usage", {}).get(
-                            "completion_tokens", output_len
-                        )
+                        if output.generated_text:
+                            output.first_content_arrival = st + output.latency
+                            output.last_content_arrival = output.first_content_arrival
+                        _record_chat_usage(output, response_json, responses_api)
                     else:
                         # Streaming response
+                        terminal_response = False
                         async for chunk_bytes in response.content:
-                            chunk_bytes = chunk_bytes.strip()
-                            if not chunk_bytes:
+                            line = chunk_bytes.decode("utf-8").strip()
+                            if not line or line.startswith(":"):
                                 continue
-
-                            chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
-                            latency = time.perf_counter() - st
+                            if not line.startswith("data:"):
+                                continue
+                            chunk = line.removeprefix("data:").lstrip()
                             if chunk == "[DONE]":
                                 pass
                             else:
                                 data = json.loads(chunk)
 
                                 # Check if this chunk contains content
-                                delta = data.get("choices", [{}])[0].get("delta", {})
-                                content = delta.get("content", "")
+                                if responses_api:
+                                    event_type = data.get("type")
+                                    content = ""
+                                    if event_type in (
+                                        "response.output_text.delta",
+                                        "response.reasoning_text.delta",
+                                        "response.reasoning_summary_text.delta",
+                                    ):
+                                        content = data.get("delta") or ""
+                                    elif event_type in (
+                                        "response.completed", "response.incomplete", "response.failed"
+                                    ):
+                                        final_response = data["response"]
+                                        _record_response_details(output, final_response)
+                                        _record_chat_usage(output, final_response, True)
+                                        _check_response_status(final_response)
+                                        terminal_response = True
+                                    elif event_type == "error":
+                                        raise ValueError(f"Responses stream error: {data}")
+                                else:
+                                    _record_chat_usage(output, data)
+                                    if data.get("error") is not None or data.get("type") == "error":
+                                        raise ValueError(f"Chat stream error: {json.dumps(data)}")
+                                    choices = data.get("choices") or []
+                                    delta = choices[0].get("delta", {}) if choices else {}
+                                    content = _chat_content(delta)
 
                                 if content:
                                     timestamp = time.perf_counter()
                                     # First token
-                                    if ttft == 0.0:
+                                    if output.first_content_arrival is None:
                                         ttft = timestamp - st
                                         output.ttft = ttft
+                                        output.first_content_arrival = timestamp
 
                                     # Decoding phase
                                     else:
@@ -585,17 +753,21 @@ async def async_request_openai_chat_completions(
                                         )
 
                                     most_recent_timestamp = timestamp
+                                    output.last_content_arrival = timestamp
                                     generated_text += content
 
-                                # Check for usage info in final chunk
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
-                                )
-
+                        if responses_api and not terminal_response:
+                            raise ValueError("Responses stream ended without a terminal response event")
                         output.generated_text = generated_text
                         output.success = True
-                        output.latency = latency
-                        output.output_len = output_len
+                        output.latency = time.perf_counter() - st
+                    output.output_len = (
+                        output.completion_tokens
+                        if output.completion_tokens is not None
+                        else (None if getattr(args, "skip_tokenizer", False) else output_len)
+                    )
+                    if getattr(args, "skip_tokenizer", False):
+                        output.prompt_len = output.prompt_tokens
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())
@@ -603,6 +775,8 @@ async def async_request_openai_chat_completions(
                     output.success = False
         except Exception:
             output.success = False
+            output.generated_text = generated_text or output.generated_text
+            output.latency = time.perf_counter() - st
             exc_info = sys.exc_info()
             output.error = "".join(traceback.format_exception(*exc_info))
 
@@ -961,6 +1135,7 @@ async def _call_profile_pd(profile_urls: List[Tuple[str, str]], mode: str) -> No
 
 
 ASYNC_REQUEST_FUNCS = {
+    "openai-responses": async_request_openai_responses,
     "sglang": async_request_sglang_generate,
     "sglang-native": async_request_sglang_generate,
     "sglang-oai": async_request_openai_completions,
@@ -1052,6 +1227,216 @@ async def get_request(
             interval = np.random.exponential(1.0 / request_rate)
             # The next request will be sent after the interval.
             await asyncio.sleep(interval)
+
+
+def calculate_usage_metrics(
+    outputs: List[RequestFuncOutput], dur_s: float
+) -> Dict[str, Any]:
+    """Tokenizer-free metrics; incomplete usage never becomes full throughput."""
+    successful = [output for output in outputs if output.success]
+    completed = len(successful)
+    with_content = sum(output.first_content_arrival is not None for output in successful)
+    result = {
+        "duration": dur_s,
+        "requested": len(outputs),
+        "failed": len(outputs) - completed,
+        "success_rate": completed / len(outputs) if outputs else None,
+        "completed": completed,
+        "successful_without_content": completed - with_content,
+        "ttft_coverage": with_content / completed if completed else None,
+        "output_limit_requests": sum(
+            output.incomplete_reason in ("max_output_tokens", "max_tokens")
+            for output in successful
+        ),
+        "content_filter_requests": sum(
+            output.incomplete_reason == "content_filter" for output in outputs
+        ),
+        "encrypted_reasoning_with_zero_reported_tokens": sum(
+            output.has_encrypted_reasoning and output.reasoning_tokens == 0
+            for output in successful
+        ),
+        "request_throughput": completed / dur_s,
+        "token_count_source": "server_usage",
+        "per_request_inter_token_latency_definition": (
+            "(last_content_arrival - first_content_arrival) / "
+            "(completion_tokens - 1); chunk/token estimate excluding trailing events"
+        ),
+    }
+    for field_name, label in (("prompt_tokens", "input"), ("completion_tokens", "output")):
+        counts = [getattr(output, field_name) for output in successful]
+        known = [count for count in counts if count is not None]
+        result[f"{label}_usage_requests"] = len(known)
+        result[f"{label}_usage_coverage"] = len(known) / completed if completed else None
+        total = sum(known) if completed and len(known) == completed else None
+        result[f"total_{label}_tokens"] = total
+        result[f"{label}_throughput"] = total / dur_s if total is not None else None
+    result["total_throughput"] = (
+        result["input_throughput"] + result["output_throughput"]
+        if result["input_throughput"] is not None and result["output_throughput"] is not None
+        else None
+    )
+    samples = {
+        "input_tokens": [
+            output.prompt_tokens
+            for output in successful
+            if output.prompt_tokens is not None
+        ],
+        "output_tokens": [
+            output.completion_tokens
+            for output in successful
+            if output.completion_tokens is not None
+        ],
+        "e2e_latency": [output.latency for output in successful],
+        "ttft": [
+            output.ttft
+            for output in successful
+            if output.first_content_arrival is not None
+        ],
+        "per_request_inter_token_latency": [
+            output.average_inter_token_latency
+            for output in successful
+            if output.average_inter_token_latency is not None
+        ],
+        "inter_chunk_latency": [
+            interval for output in successful for interval in output.itl
+        ],
+    }
+    for name, values in samples.items():
+        result[f"{name}_samples"] = len(values)
+        multiplier = 1 if name.endswith("_tokens") else 1000
+        suffix = "" if name.endswith("_tokens") else "_ms"
+        for stat, func in (
+            ("average", np.mean),
+            ("p50", lambda x: np.percentile(x, 50)),
+            ("p75", lambda x: np.percentile(x, 75)),
+            ("p90", lambda x: np.percentile(x, 90)),
+            ("p95", lambda x: np.percentile(x, 95)),
+            ("p99", lambda x: np.percentile(x, 99)),
+        ):
+            result[f"{stat}_{name}{suffix}"] = (
+                float(func(values) * multiplier) if values else None
+            )
+    return result
+
+
+def report_usage_metrics(
+    outputs: List[RequestFuncOutput], duration: float
+) -> Dict[str, Any]:
+    result = calculate_usage_metrics(outputs, duration)
+    result.update(
+        backend=args.backend,
+        dataset_name=args.dataset_name,
+        model=args.model,
+        tag=getattr(args, "tag", None),
+        request_rate=args.request_rate,
+        max_concurrency=args.max_concurrency,
+    )
+    print("\n" + " Serving Benchmark Result ".center(80, "="))
+    sections = [
+        ("Run Summary", (
+            "duration", "requested", "completed", "failed", "success_rate",
+            "successful_without_content", "ttft_coverage", "output_limit_requests",
+            "content_filter_requests", "encrypted_reasoning_with_zero_reported_tokens",
+        )),
+        ("Throughput", (
+            "request_throughput", "input_throughput", "output_throughput",
+            "total_throughput",
+        )),
+        ("Token Usage (server reported)", (
+            "token_count_source", "input_usage_requests", "input_usage_coverage",
+            "total_input_tokens", "output_usage_requests", "output_usage_coverage",
+            "total_output_tokens",
+        )),
+    ]
+    for metric, title in (
+        ("input_tokens", "Input Tokens"),
+        ("output_tokens", "Output Tokens"),
+        ("e2e_latency", "End-to-End Latency (ms)"),
+        ("ttft", "Time to First Token (ms)"),
+        ("per_request_inter_token_latency", "Per-Request Inter-Token Latency (ms)"),
+        ("inter_chunk_latency", "Inter-Chunk Latency (ms)"),
+    ):
+        suffix = "" if metric.endswith("_tokens") else "_ms"
+        sections.append((title, [f"{metric}_samples"] + [
+            f"{stat}_{metric}{suffix}"
+            for stat in ("average", "p50", "p75", "p90", "p95", "p99")
+        ]))
+    sections.append(("Configuration", (
+        "backend", "dataset_name", "model", "tag", "request_rate", "max_concurrency",
+    )))
+    for title, names in sections:
+        print("\n" + f" {title} ".center(80, "-"))
+        for name in names:
+            value = result[name]
+            label = name.replace("_", " ").capitalize().replace("Ttft", "TTFT")
+            if name.endswith("_samples"):
+                label = "Samples"
+            elif name.startswith(("average_", "p50_", "p75_", "p90_", "p95_", "p99_")):
+                label = name.split("_", 1)[0].capitalize()
+            if name == "duration":
+                label = "Benchmark duration (s)"
+            elif name.endswith("throughput"):
+                label += " (req/s)" if name == "request_throughput" else " (tok/s)"
+            if value is None:
+                display = "unavailable"
+            elif name.endswith("_coverage") or name == "success_rate":
+                display = f"{value:.2%}"
+            elif isinstance(value, float):
+                display = f"{value:,.2f}"
+            elif isinstance(value, int):
+                display = f"{value:,}"
+            else:
+                display = str(value)
+            print(f"{label + ':':<64} {display:>15}")
+    print("=" * 80)
+    print(
+        "Token throughput is unavailable unless all successful requests "
+        "report the relevant count."
+    )
+    print("Per-request inter-token latency: " + result[
+        "per_request_inter_token_latency_definition"
+    ])
+    print(
+        "Inter-chunk latency pools content arrivals. Chunks may contain multiple "
+        "tokens and usage may include unstreamed reasoning tokens."
+    )
+    if result["successful_without_content"]:
+        print("WARNING: Some successful requests returned no observable content. "
+              "TTFT and per-request ITL describe only the requests with content; "
+              "output-limit completions are included in usage throughput.")
+    if result["encrypted_reasoning_with_zero_reported_tokens"]:
+        print("WARNING: The server returned encrypted reasoning but reported zero "
+              "reasoning tokens. Reasoning breakdown cannot be verified; "
+              "output totals are used as reported, without inferring hidden token timestamps.")
+    details = {
+        "input_lens": [output.prompt_tokens for output in outputs],
+        "output_lens": [output.completion_tokens for output in outputs],
+        "reasoning_tokens": [output.reasoning_tokens for output in outputs],
+        "response_statuses": [output.response_status for output in outputs],
+        "incomplete_reasons": [output.incomplete_reason for output in outputs],
+        "reasoning_efforts": [output.reasoning_effort for output in outputs],
+        "has_encrypted_reasoning": [output.has_encrypted_reasoning for output in outputs],
+        "ttfts": [
+            output.ttft if output.first_content_arrival is not None else None
+            for output in outputs
+        ],
+        "e2e_latencies": [output.latency for output in outputs],
+        "inter_chunk_latencies": [output.itl for output in outputs],
+        "per_request_inter_token_latencies": [
+            output.average_inter_token_latency for output in outputs
+        ],
+        "first_content_arrivals": [output.first_content_arrival for output in outputs],
+        "last_content_arrivals": [output.last_content_arrival for output in outputs],
+        "generated_texts": [output.generated_text for output in outputs],
+        "errors": [output.error for output in outputs],
+        "successes": [output.success for output in outputs],
+    }
+    output_file = args.output_file or (
+        f"{args.backend}_{datetime.now():%m%d}_{args.num_prompts}_{args.dataset_name}.jsonl"
+    )
+    with open(output_file, "a") as file:
+        file.write(json.dumps(result | details if args.output_details else result) + "\n")
+    return result | details
 
 
 def calculate_metrics(
@@ -1360,7 +1745,7 @@ async def benchmark(
         output_len=min(test_request.output_len, 32),
         lora_name=lora_name,
         image_data=test_request.image_data,
-        extra_request_body=extra_request_body,
+        extra_request_body={**extra_request_body, **test_request.extra_request_body},
     )
 
     # Run warmup requests
@@ -1482,6 +1867,7 @@ async def benchmark(
             )
         )
     outputs: List[RequestFuncOutput] = await asyncio.gather(*tasks)
+    benchmark_duration = time.perf_counter() - benchmark_start_time
     if is_multi_turn:
         outputs = [x for output in outputs for x in output]
 
@@ -1503,6 +1889,9 @@ async def benchmark(
 
     if pbar is not None:
         pbar.close()
+
+    if tokenizer is None:
+        return report_usage_metrics(outputs, benchmark_duration)
 
     if "sglang" in backend and not getattr(args, "azureml_model_group", None):
         server_info = requests.get(
@@ -1527,7 +1916,6 @@ async def benchmark(
         accept_length = None
 
     # Compute metrics and print results
-    benchmark_duration = time.perf_counter() - benchmark_start_time
     metrics, output_lens = calculate_metrics(
         input_requests=None if is_multi_turn else input_requests,
         outputs=outputs,
@@ -1723,6 +2111,7 @@ async def benchmark(
     result_details = {
         "input_lens": [output.prompt_len for output in outputs],
         "output_lens": output_lens,
+        "reasoning_tokens": [output.reasoning_tokens for output in outputs],
         "ttfts": [output.ttft for output in outputs],
         "itls": [output.itl for output in outputs],
         "generated_texts": [output.generated_text for output in outputs],
@@ -1773,6 +2162,22 @@ def run_benchmark(args_: argparse.Namespace):
     if not hasattr(args, "tokenize_prompt"):
         args.tokenize_prompt = False
 
+    if args.backend == "openai-responses" and not getattr(args, "skip_tokenizer", False):
+        raise ValueError("--backend openai-responses requires --skip-tokenizer --dataset-name openai")
+
+    if getattr(args, "skip_tokenizer", False):
+        if args.dataset_name != "openai" or ASYNC_REQUEST_FUNCS.get(
+            args.backend
+        ) not in (async_request_openai_chat_completions, async_request_openai_responses):
+            raise ValueError(
+                "--skip-tokenizer requires --dataset-name openai and a chat backend "
+                "(sglang-oai-chat, vllm-chat, lmdeploy-chat, or openai-responses)"
+            )
+        if args.tokenize_prompt or getattr(args, "apply_chat_template", False):
+            raise ValueError(
+                "--skip-tokenizer cannot tokenize prompts or apply a chat template"
+            )
+
     if not hasattr(args, "plot_throughput"):
         args.plot_throughput = False
 
@@ -1800,7 +2205,7 @@ def run_benchmark(args_: argparse.Namespace):
         args.served_model_name = None
 
     if getattr(args, "print_requests", False):
-        assert args.backend == "sglang-oai-chat"  # only support this now
+        assert args.backend in ("sglang-oai-chat", "openai-responses")
 
     print(f"benchmark_args={args}")
 
@@ -1837,7 +2242,11 @@ def run_benchmark(args_: argparse.Namespace):
         else f"http://{args.host}:{args.port}/v1/models"
     )
 
-    if args.backend == "sglang-embedding":
+    if args.backend == "openai-responses":
+        api_url = _append_endpoint_path(
+            args.base_url or f"http://{args.host}:{args.port}", "/v1/responses"
+        )
+    elif args.backend == "sglang-embedding":
         api_url = (
             f"{args.base_url}/v1/embeddings"
             if args.base_url
@@ -1924,7 +2333,11 @@ def run_benchmark(args_: argparse.Namespace):
         print("No model specified or found. Please provide a model using `--model`.")
         sys.exit(1)
 
-    if args.backend != "sglang-embedding" and not check_chat_template(args.model):
+    if (
+        not getattr(args, "skip_tokenizer", False)
+        and args.backend != "sglang-embedding"
+        and not check_chat_template(args.model)
+    ):
         print(
             "\nWARNING It is recommended to use the `Chat` or `Instruct` model for benchmarking.\n"
             "Because when the tokenizer counts the output tokens, if there is gibberish, it might count incorrectly.\n"
@@ -1958,7 +2371,9 @@ def run_benchmark(args_: argparse.Namespace):
     backend = args.backend
     model_id = args.served_model_name or args.model
     tokenizer_id = args.tokenizer if args.tokenizer is not None else args.model
-    tokenizer = get_tokenizer(tokenizer_id)
+    tokenizer = (
+        None if getattr(args, "skip_tokenizer", False) else get_tokenizer(tokenizer_id)
+    )
     input_requests = get_dataset(args, tokenizer, model_id)
 
     # compatible with SimpleNamespace
@@ -2013,6 +2428,14 @@ class LoRAPathAction(argparse.Action):
 
 if __name__ == "__main__":
     parser = ArgumentParser(description="Benchmark the online serving throughput.")
+    parser.add_argument(
+        "--skip-tokenizer",
+        action="store_true",
+        help="Send OpenAI dataset messages unchanged without loading a tokenizer; "
+        "use server usage for counts. Requires --dataset-name openai and a chat "
+        "backend, e.g. sglang-oai-chat or openai-responses. Per-request ITL excludes trailing usage delay; "
+        "inter-chunk latency is not token-level ITL.",
+    )
     parser.add_argument(
         "--backend",
         type=str,
